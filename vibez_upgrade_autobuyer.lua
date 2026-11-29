@@ -2591,7 +2591,7 @@ end
 function EventsController:GetResetCooldown(layerId)
     local map = Config.EventResetCooldowns
     local raw = type(map) == "table" and map[layerId] or nil
-    return math.max(0.5, tonumber(raw) or 1.5)
+    return math.max(0, tonumber(raw) or 1.5)
 end
 
 function EventsController:GetPendingCcuGain()
@@ -4831,7 +4831,7 @@ local function buildUI()
         Title = "Update Cooldown (s)",
         Desc = "Minimum seconds between Update triggers.",
         Step = 0.5,
-        Min = 0.5,
+        Min = 0,
         Max = 300,
     }, function() return EventsController:GetResetCooldown("Update") end, function(v)
         Config.EventResetCooldowns.Update = v
@@ -4859,7 +4859,7 @@ local function buildUI()
         Title = "CCU-Ify Cooldown (s)",
         Desc = "Minimum seconds between CCU-Ify triggers.",
         Step = 0.5,
-        Min = 0.5,
+        Min = 0,
         Max = 300,
     }, function() return EventsController:GetResetCooldown("Ccuify") end, function(v)
         Config.EventResetCooldowns.Ccuify = v
@@ -4895,7 +4895,7 @@ local function buildUI()
         Title = "New Game Cooldown (s)",
         Desc = "Minimum seconds between New Game Loop triggers.",
         Step = 0.5,
-        Min = 0.5,
+        Min = 0,
         Max = 300,
     }, function() return EventsController:GetResetCooldown("NewGame") end, function(v)
         Config.EventResetCooldowns.NewGame = v
