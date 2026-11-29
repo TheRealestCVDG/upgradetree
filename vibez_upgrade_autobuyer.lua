@@ -1,5 +1,5 @@
---[[
-    Vibez's Upgrade Tree — Upgrade Autobuyer
+﻿--[[
+    Vibez's Upgrade Tree â€” Upgrade Autobuyer
     Author: olliE
     Modular state-driven upgrade autobuyer, reset layer controller,
     misc utilities, and JSON config manager with WindUI dashboard.
@@ -226,6 +226,9 @@ local TREE_ORDER = {
     "Ascension",
     "Blackhole",
     "Halloween",
+    "Million",
+    "Desert",
+    "Cactus",
 }
 
 local RESET_LAYER_DEFS = {
@@ -250,6 +253,9 @@ local TREE_BRANCH = {
     Extra = "Useless",
     UselessRebirth = "Useless",
     Halloween = "Halloween",
+    Million = "Million",
+    Desert = "Studs",
+    Cactus = "Studs",
 }
 
 local RESET_BRANCH_ORDER = { "Main", "Useless", "Halloween" }
@@ -306,12 +312,27 @@ local DEFAULT_CONFIG = {
         Ascension = true,
         Blackhole = true,
         Halloween = true,
+        Million = true,
+        Desert = true,
+        Cactus = true,
     },
 
     -- Reset Layers (ALL OFF BY DEFAULT)
     ResetTimerEnabled = true,
     ResetCountdownSeconds = 15,
     ResetCooldownSeconds = 3,
+    ResetLayerCooldowns = {
+        Rebirth = 3,
+        Prestige = 3,
+        Sacrifice = 3,
+        Ascension = 3,
+        DarkMatter = 3,
+        Reboot = 3,
+        UselessRebirth = 3,
+        Zombie = 3,
+        Ghost = 3,
+        HalloweenLoop = 3,
+    },
     ResetRequireBuySinceReset = true,
     ResetWaitUntilNoUpgrades = true,
     ResetLayers = {
@@ -326,6 +347,59 @@ local DEFAULT_CONFIG = {
         Ghost = false,
         HalloweenLoop = false,
     },
+
+    -- Studs Automation (ALL ACTIVE AUTOMATION OFF BY DEFAULT)
+    AutoStudClick = false,
+    StudClickExtraDelay = 0.02,
+    AutoStudUpgrades = false,
+    StudUpgradeBuyMax = true,
+    StudUpgradePriority = "Cooldown > Mult > Gain",
+    EnabledStudUpgrades = {
+        StudGain = true,
+        StudMultiplier = true,
+        StudCooldown = true,
+    },
+    StudifySaveThresholdPct = 0,
+    AutoBuyStudTrees = false,
+    AutoStudify = false,
+    StudifyWaitForDesert = false,
+    AutoCactusReset = false,
+    CactusWaitForDesert = false,
+    AutoSnowstorm = false,
+    AutoSingularity = false,
+    StudResetCooldown = 1.5,
+    StudResetCooldowns = {
+        Studify = 1.5,
+        Cactus = 1.5,
+        Snowstorm = 1.5,
+        Singularity = 1.5,
+    },
+
+    -- Events Automation (1M Event & Halloween — ALL ACTIVE AUTOMATION OFF BY DEFAULT)
+    AutoBuyMillionTree = false,
+    EnabledMillionSubtrees = {
+        Visits = true,
+        Likes = true,
+        Ccu = true,
+    },
+    AutoMillionUpdate = false,
+    MillionUpdateWaitForUpgrades = false,
+    AutoCcuify = false,
+    MinCcuifyGain = 0,
+    CcuifyWaitForUpgrades = false,
+    AutoNewGame = false,
+    EventResetCooldowns = {
+        Update = 1.5,
+        Ccuify = 2.0,
+        NewGame = 2.0,
+    },
+    AutoBuyHalloweenTree = false,
+    EnabledHalloweenSubtrees = {
+        Pumpkins = true,
+        Zombies = true,
+        Ghosts = true,
+    },
+    HalloweenBypassGlobalTimer = false,
 
     -- Misc
     WalkSpeedEnabled = false,
@@ -367,6 +441,8 @@ local State = {
         Main = os.clock(),
         Useless = os.clock(),
         Halloween = os.clock(),
+        Million = os.clock(),
+        Studs = os.clock(),
     },
     LastBuyTickAt = 0,
     SessionBuys = 0,
@@ -376,10 +452,17 @@ local State = {
         Main = 0,
         Useless = 0,
         Halloween = 0,
+        Million = 0,
+        Studs = 0,
     },
     LastResetLayer = "None",
     LastActionMessage = "Idle (fail-closed on startup)",
     ActivityLog = {},
+
+    SessionStudClicks = 0,
+    SessionStudUpgrades = 0,
+    LastStudAction = "Idle",
+    LastEventAction = "Idle",
 
     NodeAttempts = {},
     Rates = {
@@ -390,6 +473,10 @@ local State = {
         AscensionPoints = 0,
         Matter = 0,
         Pumpkins = 0,
+        SandStuds = 0,
+        Visits = 0,
+        Likes = 0,
+        CcuGain = 0,
     },
 
     OriginCFrame = nil,
@@ -423,8 +510,387 @@ local function logActivity(msg)
 end
 
 --// =========================================================================
---// 4. GAME STATE READER (LIVE DATA)
+--// 4. STUD CONFIG LOADER & GAME STATE READER (LIVE DATA)
 --// =========================================================================
+
+local cachedStudConfig = nil
+
+local function buildStudConfigFallback()
+    local t = {
+        REQUIRED_REBOOT = 10,
+        BASE_GAIN = 1,
+        BASE_MULTIPLIER = 1,
+        BASE_COOLDOWN = 1,
+        MIN_COOLDOWN = 0.1,
+        COOLDOWN_PER_LEVEL = 0.1,
+        XP_PER_CLICK = 1,
+        BASE_XP_GOAL = 10,
+        XP_GOAL_GROWTH = 10,
+        LEVEL_STUD_MULT = 2,
+        DESERT_REQUIRED_STUDIFY = 5,
+        BASE_SAND_PER_SECOND = 1,
+        DESERT_DEFAULT_CURRENCY = "SandStuds",
+        SNOWY_REQUIRED_STUDIFY = 10,
+        SNOWSTORM_REWARDS = { StudMult = 5, SandMult = 5, UnlocksCactus = true },
+        CACTUS_REQUIRED_STUDIFY = 7,
+        CACTUS_RESET_COST = 100000000,
+        SINGULARITY_UNLOCK_BUTTON = "Button8",
+        SINGULARITY_REWARDS = {
+            Studs = 3,
+            StudXP = 5,
+            SandStuds = 2,
+        },
+        UpgradeOrder = { "StudGain", "StudMultiplier", "StudCooldown" },
+        Upgrades = {
+            StudGain = {
+                LevelStat = "StudGainLevel",
+                CapBonusStat = "StudGainCapBonus",
+                StudifyCapKey = "GainCapBonus",
+                BaseMaxLevel = 9,
+                BaseCost = 10,
+                CostGrowth = 1.25,
+            },
+            StudMultiplier = {
+                LevelStat = "StudMultiplierLevel",
+                CapBonusStat = "StudMultiplierCapBonus",
+                StudifyCapKey = "MultCapBonus",
+                BaseMaxLevel = 9,
+                BaseCost = 100,
+                CostGrowth = 3,
+            },
+            StudCooldown = {
+                LevelStat = "StudCooldownLevel",
+                BaseMaxLevel = 9,
+                BaseCost = 100,
+                CostGrowth = 2.5,
+            },
+        },
+        StudifyTiers = {
+            { Cost = 2500000, StudMult = 2, GainCapBonus = 10, MultCapBonus = 10 },
+            { Cost = 250000000, StudMult = 2, AutoClickInterval = 1 },
+            { Cost = 1000000000, StudMult = 3, GainCapBonus = 30 },
+            { Cost = 100000000000, StudMult = 3, MultCapBonus = 5, AutoClickInterval = 0.25 },
+            { Cost = 25000000000000, StudMult = 2 },
+            { Cost = 500000000000000, StudMult = 4, SandMult = 2, MultCapBonus = 10 },
+            { Cost = 1E+18, StudMult = 2, UnlockDesertButtons = { "Button10" } },
+            { Cost = 5E+20, SandMult = 2, MultCapBonus = 15, AutoClickInterval = 0.1 },
+            { Cost = 5E+25, AutobuyUpgrades = true, GainCapBonus = 200 },
+            { Cost = 5E+26 },
+        },
+        DesertButtons = {
+            Button1 = { StartSand = true, Currency = "Studs" },
+            Button2 = { SandMult = 2 },
+            Button3 = { SandMult = 1.5 },
+            Button4 = { SandMult = 5 },
+            Button5 = { SandMult = 2 },
+            Button6 = { SandMult = 4 },
+            Button7 = { SandMult = 1.25 },
+            Button8 = { SandMult = 8 },
+            Button9 = { StudMult = 10 },
+            Button10 = { SandMult = 3 },
+            Button11 = { SandMult = 2 },
+            Button12 = { SandMult = 1.4 },
+            Button13 = { SandMult = 2 },
+            Button14 = { SandMult = 10 },
+            Button15 = { StudMult = 100 },
+        },
+        CactusButtons = {
+            Button1 = { SandMult = 2 },
+            Button2 = { SandMult = 2 },
+            Button3 = { CactusMult = 2 },
+            Button4 = { CactusMult = 2 },
+            Button5 = { SandMult = 2 },
+            Button6 = { SandMult = 2 },
+            Button7 = { CactusMult = 2 },
+            Button8 = {},
+        },
+    }
+    t.MAX_STUDIFY = #t.StudifyTiers
+
+    function t.read(hs, statName)
+        local obj = hs and hs:FindFirstChild(statName)
+        return (obj and obj:IsA("ValueBase") and type(obj.Value) == "number") and obj.Value or 0
+    end
+
+    function t.hasSnowstormed(hs)
+        return t.read(hs, "Snowstorm") >= 1
+    end
+
+    function t.hasSingularity(hs)
+        return t.read(hs, "Singularity") >= 1
+    end
+
+    function t.isSnowyUnlocked(hs)
+        return t.hasSnowstormed(hs) or t.hasSingularity(hs) or t.read(hs, "Studify") >= t.SNOWY_REQUIRED_STUDIFY
+    end
+
+    function t.canSnowstorm(hs)
+        return not t.hasSnowstormed(hs) and t.read(hs, "Studify") >= t.SNOWY_REQUIRED_STUDIFY
+    end
+
+    function t.getSnowstormMultiplier(hs, key)
+        if t.hasSnowstormed(hs) then
+            return t.SNOWSTORM_REWARDS[key] or 1
+        end
+        return 1
+    end
+
+    function t.getSingularityMultiplier(hs, key)
+        if t.hasSingularity(hs) then
+            return t.SINGULARITY_REWARDS[key] or 1
+        end
+        return 1
+    end
+
+    function t.isCactusUnlocked(hs)
+        return t.hasSnowstormed(hs) and t.read(hs, "Studify") >= t.CACTUS_REQUIRED_STUDIFY
+    end
+
+    local function cactusProduct(ownedCactus, key)
+        local prod = 1
+        if not ownedCactus then
+            return prod
+        end
+        for btnName, info in pairs(t.CactusButtons) do
+            if info[key] and ownedCactus:FindFirstChild(btnName) then
+                prod *= info[key]
+            end
+        end
+        return prod
+    end
+
+    function t.getCactusGain(ownedCactus)
+        return cactusProduct(ownedCactus, "CactusMult")
+    end
+
+    function t.getCactusSandMultiplier(ownedCactus)
+        return cactusProduct(ownedCactus, "SandMult")
+    end
+
+    function t.isCactusButtonUnlocked(btnName, hs, parents, ownedCactus)
+        if not t.isCactusUnlocked(hs) then
+            return false
+        end
+        if btnName == "Button1" then
+            return true
+        end
+        if parents and ownedCactus then
+            for _, p in ipairs(parents) do
+                if ownedCactus:FindFirstChild(p) then
+                    return true
+                end
+            end
+        end
+        return false
+    end
+
+    function t.getStudifyBonus(studify, key)
+        local total = 0
+        for i = 1, math.min(studify, t.MAX_STUDIFY) do
+            total += t.StudifyTiers[i][key] or 0
+        end
+        return total
+    end
+
+    function t.getStudifyMultiplier(studify)
+        local prod = 1
+        for i = 1, math.min(studify, t.MAX_STUDIFY) do
+            prod *= t.StudifyTiers[i].StudMult or 1
+        end
+        return prod
+    end
+
+    function t.getStudifySandMultiplier(studify)
+        local prod = 1
+        for i = 1, math.min(studify, t.MAX_STUDIFY) do
+            prod *= t.StudifyTiers[i].SandMult or 1
+        end
+        return prod
+    end
+
+    function t.getStudifyCost(studify)
+        local tier = t.StudifyTiers[studify + 1]
+        return tier and tier.Cost or nil
+    end
+
+    function t.getMaxLevel(upgradeId, hs)
+        local upg = t.Upgrades[upgradeId]
+        local bonus = upg.CapBonusStat and t.read(hs, upg.CapBonusStat) or 0
+        if upg.StudifyCapKey then
+            bonus += t.getStudifyBonus(t.read(hs, "Studify"), upg.StudifyCapKey)
+        end
+        return upg.BaseMaxLevel + bonus
+    end
+
+    function t.getCost(upgradeId, lv)
+        local upg = t.Upgrades[upgradeId]
+        return math.round(upg.BaseCost * (upg.CostGrowth ^ lv))
+    end
+
+    function t.getGain(lv)
+        return t.BASE_GAIN + lv
+    end
+
+    function t.getMultiplier(lv)
+        return t.BASE_MULTIPLIER * (2 ^ lv)
+    end
+
+    function t.getCooldown(lv)
+        return math.max(t.MIN_COOLDOWN, math.round((t.BASE_COOLDOWN - t.COOLDOWN_PER_LEVEL * lv) * 10) / 10)
+    end
+
+    function t.getXpGoal(lv)
+        return t.BASE_XP_GOAL * (t.XP_GOAL_GROWTH ^ lv)
+    end
+
+    function t.getDesertCurrency(btnName)
+        local info = t.DesertButtons[btnName]
+        return (info and info.Currency) or t.DESERT_DEFAULT_CURRENCY
+    end
+
+    function t.getDesertGateTier(btnName)
+        for idx, tier in ipairs(t.StudifyTiers) do
+            if tier.UnlockDesertButtons and table.find(tier.UnlockDesertButtons, btnName) then
+                return idx
+            end
+        end
+        return nil
+    end
+
+    function t.isDesertButtonUnlocked(btnName, studify, parents, ownedDesert)
+        if studify < t.DESERT_REQUIRED_STUDIFY then
+            return false
+        end
+        local gateTier = t.getDesertGateTier(btnName)
+        if gateTier and studify < gateTier then
+            return false
+        end
+        if btnName == "Button1" then
+            return true
+        end
+        local hasParents = parents ~= nil and #parents > 0
+        if hasParents and ownedDesert then
+            for _, p in ipairs(parents) do
+                if ownedDesert:FindFirstChild(p) then
+                    return true
+                end
+            end
+        end
+        return (gateTier ~= nil) and (not hasParents)
+    end
+
+    function t.getSandPerSecond(hs, ownedDesert)
+        if not ownedDesert then
+            return 0
+        end
+        local rate = t.BASE_SAND_PER_SECOND
+        local started = false
+        for btnName, info in pairs(t.DesertButtons) do
+            if ownedDesert:FindFirstChild(btnName) then
+                if info.StartSand then
+                    started = true
+                end
+                if info.SandMult then
+                    rate *= info.SandMult
+                end
+            end
+        end
+        if not started then
+            return 0
+        end
+        local parent = hs and hs.Parent
+        local ownedCactus = parent and parent:FindFirstChild("OwnedCactusButtons")
+        return rate
+            * t.getStudifySandMultiplier(t.read(hs, "Studify"))
+            * t.getSnowstormMultiplier(hs, "SandMult")
+            * t.getCactusSandMultiplier(ownedCactus)
+            * t.getSingularityMultiplier(hs, "SandStuds")
+    end
+
+    function t.getDesertStudMultiplier(ownedDesert)
+        if not ownedDesert then
+            return 1
+        end
+        local prod = 1
+        for btnName, info in pairs(t.DesertButtons) do
+            if info.StudMult and ownedDesert:FindFirstChild(btnName) then
+                prod *= info.StudMult
+            end
+        end
+        return prod
+    end
+
+    function t.getStudsPerClick(hs)
+        local parent = hs and hs.Parent
+        local ownedDesert = parent and parent:FindFirstChild("OwnedDesertButtons")
+        local gain = t.getGain(t.read(hs, "StudGainLevel"))
+        local mult = t.getMultiplier(t.read(hs, "StudMultiplierLevel"))
+        local lvMult = t.LEVEL_STUD_MULT ^ t.read(hs, "StudLevel")
+        local studifyMult = t.getStudifyMultiplier(t.read(hs, "Studify"))
+        local desertMult = t.getDesertStudMultiplier(ownedDesert)
+        local snowMult = t.getSnowstormMultiplier(hs, "StudMult")
+        local singMult = t.getSingularityMultiplier(hs, "Studs")
+        return gain * mult * lvMult * studifyMult * desertMult * snowMult * singMult
+    end
+
+    function t.canSingularity(hs, ownedCactus)
+        return not t.hasSingularity(hs) and (ownedCactus ~= nil and ownedCactus:FindFirstChild(t.SINGULARITY_UNLOCK_BUTTON) ~= nil)
+    end
+
+    return t
+end
+
+local function getStudConfig()
+    if type(cachedStudConfig) == "table" then
+        return cachedStudConfig
+    end
+    local mod = ReplicatedStorage:FindFirstChild("StudConfig")
+    if mod and mod:IsA("ModuleScript") then
+        local ok, loaded = pcall(require, mod)
+        if ok and type(loaded) == "table" then
+            cachedStudConfig = loaded
+            return cachedStudConfig
+        end
+    end
+    cachedStudConfig = buildStudConfigFallback()
+    return cachedStudConfig
+end
+
+local MILLION_UPDATE_REQ = {
+    Button15 = 4,
+    Button16 = 4,
+    Button17 = 4,
+    Button18 = 10,
+    Button11l = 7,
+    Button12l = 7,
+    Button13l = 7,
+}
+
+local MILLION_ROOTS = {
+    Button1 = true,
+    Button1l = true,
+    Button15 = true,
+    Button18 = true,
+    Button11l = true,
+    Button1c = true,
+    Button2c = true,
+    Button3c = true,
+}
+
+local MILLION_UPDATE_COSTS = {
+    1e6,
+    2.5e6,
+    1e8,
+    4e8,
+    1e10,
+    1e11,
+    1e12,
+    1e13,
+    1e14,
+    2.5e14,
+}
+
+local CCUIFY_MIN_VISITS = 1e15
 
 local TREE_DEFS = {
     {
@@ -490,6 +956,30 @@ local TREE_DEFS = {
         boughtEvent = "HalloweenButtonBought",
         root = "Button1p",
         excluded = {},
+    },
+    {
+        id = "Million",
+        wsFolder = "MillionButtons",
+        ownedFolder = "OwnedMillionButtons",
+        boughtEvent = "MillionButtonBought",
+        root = "Button1",
+        excluded = { CcuifyButton = true },
+    },
+    {
+        id = "Desert",
+        wsFolder = "DesertButtons",
+        ownedFolder = "OwnedDesertButtons",
+        boughtEvent = "DesertButtonBought",
+        root = "Button1",
+        excluded = {},
+    },
+    {
+        id = "Cactus",
+        wsFolder = "CactusButtons",
+        ownedFolder = "OwnedCactusButtons",
+        boughtEvent = "CactusButtonBought",
+        root = "Button1",
+        excluded = { CactusButton = true },
     },
 }
 
@@ -563,6 +1053,18 @@ local function resolveCurrencyForButton(treeId, btnName)
             return "Zombies"
         end
         return "Ghosts"
+    elseif treeId == "Million" then
+        local suffix = string.match(btnName, "^Button%d+(%a*)$")
+        if suffix == "l" then
+            return "Likes"
+        elseif suffix == "c" then
+            return "Ccu"
+        end
+        return "Visits"
+    elseif treeId == "Desert" then
+        return getStudConfig().getDesertCurrency(btnName)
+    elseif treeId == "Cactus" then
+        return "Cactus"
     end
     return "Points"
 end
@@ -638,6 +1140,25 @@ function GameState:GetCurrencies()
         Ghosts = getNumberStat(hs, "Ghosts"),
         HalloweenLoop = getNumberStat(hs, "HalloweenLoop"),
         XP = getNumberStat(hs, "XP"),
+        Studs = getNumberStat(hs, "Studs"),
+        StudLevel = getNumberStat(hs, "StudLevel"),
+        StudXP = getNumberStat(hs, "StudXP"),
+        StudGainLevel = getNumberStat(hs, "StudGainLevel"),
+        StudGainCapBonus = getNumberStat(hs, "StudGainCapBonus"),
+        StudMultiplierLevel = getNumberStat(hs, "StudMultiplierLevel"),
+        StudMultiplierCapBonus = getNumberStat(hs, "StudMultiplierCapBonus"),
+        StudCooldownLevel = getNumberStat(hs, "StudCooldownLevel"),
+        Studify = getNumberStat(hs, "Studify"),
+        SandStuds = getNumberStat(hs, "SandStuds"),
+        Cactus = getNumberStat(hs, "Cactus"),
+        Snowstorm = getNumberStat(hs, "Snowstorm"),
+        Singularity = getNumberStat(hs, "Singularity"),
+        Visits = getNumberStat(hs, "Visits"),
+        Likes = getNumberStat(hs, "Likes"),
+        Updates = getNumberStat(hs, "Updates"),
+        Ccu = getNumberStat(hs, "Ccu"),
+        Ccuifies = getNumberStat(hs, "Ccuifies"),
+        NewGames = getNumberStat(hs, "NewGames"),
     }
 end
 
@@ -653,6 +1174,7 @@ function GameState:GetSnapshot()
     local currencies = self:GetCurrencies()
     local hrp = self:GetPlayerRoot()
     local playerPos = hrp and hrp.Position or nil
+    local sc = getStudConfig()
 
     local ownedByTree = {}
     for _, def in ipairs(TREE_DEFS) do
@@ -668,6 +1190,9 @@ function GameState:GetSnapshot()
         Ascension = ownedByTree.Sacrifice["Button38"] == true or currencies.Ascensions > 0 or countSet(ownedByTree.Ascension) > 0,
         BlackholeMain = ownedByTree.Ascension["Button11a"] == true or currencies.Atoms > 0 or currencies.Matter > 0 or currencies.DarkMatter > 0,
         Halloween = true,
+        Million = true,
+        Desert = currencies.Reboot >= sc.REQUIRED_REBOOT and currencies.Studify >= sc.DESERT_REQUIRED_STUDIFY,
+        Cactus = currencies.Reboot >= sc.REQUIRED_REBOOT and currencies.Snowstorm >= 1 and currencies.Studify >= sc.CACTUS_REQUIRED_STUDIFY,
     }
 
     local nodes = {}
@@ -678,9 +1203,25 @@ function GameState:GetSnapshot()
         local ownedSet = ownedByTree[def.id]
         local unlockedSet = {}
         local rtUnlockedSet = {}
+        local parentsByChild = {}
 
         if wsFolder then
             for _, model in ipairs(wsFolder:GetChildren()) do
+                if def.id == "Desert" then
+                    local bs = model:FindFirstChild("ButtonStuff")
+                    local nb = bs and bs:FindFirstChild("NextButtons")
+                    if nb then
+                        for _, nv in ipairs(nb:GetChildren()) do
+                            if nv:IsA("ObjectValue") then
+                                local targetName = (nv.Value and nv.Value.Name) or nv.Name
+                                if type(targetName) == "string" and targetName ~= "" then
+                                    parentsByChild[targetName] = parentsByChild[targetName] or {}
+                                    table.insert(parentsByChild[targetName], model.Name)
+                                end
+                            end
+                        end
+                    end
+                end
                 if ownedSet[model.Name] and not isResetTriggerName(def, model.Name) then
                     if def.id == "Blackhole" then
                         if string.match(model.Name, "^Button%d+rt$") then
@@ -716,6 +1257,7 @@ function GameState:GetSnapshot()
         local totalUpgrades = 0
         local ownedUpgrades = 0
         local unlockedUpgrades = 0
+        local ownedFolderInst = LocalPlayer and LocalPlayer:FindFirstChild(def.ownedFolder)
 
         if wsFolder then
             for _, model in ipairs(wsFolder:GetChildren()) do
@@ -743,6 +1285,23 @@ function GameState:GetSnapshot()
                                     end
                                 elseif gateOpen.BlackholeMain then
                                     isUnlocked = (model.Name == def.root) or (unlockedSet[model.Name] == true)
+                                end
+                            elseif def.id == "Desert" then
+                                if gateOpen.Desert then
+                                    isUnlocked = sc.isDesertButtonUnlocked(model.Name, currencies.Studify, parentsByChild[model.Name], ownedFolderInst)
+                                end
+                            elseif def.id == "Million" then
+                                local suffix = string.match(model.Name, "^Button%d+(%a*)$")
+                                local subtreeOpen = false
+                                if suffix == "" then
+                                    subtreeOpen = true
+                                elseif suffix == "l" then
+                                    subtreeOpen = (currencies.Updates >= 2)
+                                elseif suffix == "c" then
+                                    subtreeOpen = (currencies.Updates >= 10 or currencies.Ccuifies >= 1)
+                                end
+                                if subtreeOpen and currencies.Updates >= (MILLION_UPDATE_REQ[model.Name] or 0) then
+                                    isUnlocked = (MILLION_ROOTS[model.Name] == true) or (unlockedSet[model.Name] == true)
                                 end
                             else
                                 if gateOpen[def.id] then
@@ -837,7 +1396,13 @@ function PurchasePolicy.Evaluate(snapshot, cfg, attempts, now)
 
     for _, node in ipairs(snapshot.nodes) do
         if not node.owned and not node.isResetTrigger and node.unlocked then
-            if cfg.EnabledTrees[node.treeId] then
+            local subtreeEnabled = true
+            if node.treeId == "Million" and type(cfg.EnabledMillionSubtrees) == "table" and cfg.EnabledMillionSubtrees[node.currency] == false then
+                subtreeEnabled = false
+            elseif node.treeId == "Halloween" and type(cfg.EnabledHalloweenSubtrees) == "table" and cfg.EnabledHalloweenSubtrees[node.currency] == false then
+                subtreeEnabled = false
+            end
+            if cfg.EnabledTrees[node.treeId] and subtreeEnabled then
                 local blocked = isBlockedByAttempt(attempts, node.key, now)
                 if blocked then
                     blockedCount += 1
@@ -1189,6 +1754,25 @@ function ResetLayerController:GetCountdownRemaining(now, branch)
     return math.max(0, waitSec - elapsed)
 end
 
+function ResetLayerController:GetLayerCooldown(layerId)
+    local map = Config.ResetLayerCooldowns
+    local raw = type(map) == "table" and map[layerId] or nil
+    if raw == nil then
+        raw = Config.ResetCooldownSeconds
+    end
+    return math.max(0, tonumber(raw) or 3)
+end
+
+function ResetLayerController:GetLayerCooldownRemaining(layerId, now)
+    now = now or os.clock()
+    local lastFire = self.LastLayerFireAt[layerId] or 0
+    if lastFire <= 0 then
+        return 0
+    end
+    local cd = self:GetLayerCooldown(layerId)
+    return math.max(0, cd - (now - lastFire))
+end
+
 function ResetLayerController:Step()
     if not State.Running then
         return
@@ -1225,7 +1809,6 @@ function ResetLayerController:Step()
         end
     end
 
-    local cooldown = math.max(0, tonumber(Config.ResetCooldownSeconds) or 3)
     for _, branch in ipairs(RESET_BRANCH_ORDER) do
         local branchList = RESET_BRANCH_PRIORITY[branch]
         local branchEnabled = false
@@ -1238,9 +1821,10 @@ function ResetLayerController:Step()
 
         if branchEnabled then
             local branchReady = true
-            if self:GetCountdownRemaining(now, branch) > 0 then
+            local bypassTimer = (branch == "Halloween" and Config.HalloweenBypassGlobalTimer == true)
+            if not bypassTimer and self:GetCountdownRemaining(now, branch) > 0 then
                 branchReady = false
-            elseif Config.ResetRequireBuySinceReset and (State.LastUpgradeBoughtAtByBranch[branch] or 0) <= (State.LastResetAtByBranch[branch] or 0) then
+            elseif not bypassTimer and Config.ResetRequireBuySinceReset and (State.LastUpgradeBoughtAtByBranch[branch] or 0) <= (State.LastResetAtByBranch[branch] or 0) then
                 branchReady = false
             elseif Config.ResetWaitUntilNoUpgrades and (eligibleByBranch[branch] or 0) > 0 then
                 branchReady = false
@@ -1250,7 +1834,8 @@ function ResetLayerController:Step()
                 for _, layerId in ipairs(branchList) do
                     if Config.ResetLayers[layerId] then
                         local lastFire = self.LastLayerFireAt[layerId] or 0
-                        if (now - lastFire) >= cooldown
+                        local layerCd = self:GetLayerCooldown(layerId)
+                        if (now - lastFire) >= layerCd
                             and not self:IsLayerBlocked(layerId, now)
                             and self:CanTriggerLayer(layerId, snapshot)
                         then
@@ -1260,6 +1845,798 @@ function ResetLayerController:Step()
                     end
                 end
             end
+        end
+    end
+end
+
+--// =========================================================================
+--// 7B. STUDS AUTOMATION CONTROLLER (CLICKER, BOARD, DESERT, CACTUS, RESETS)
+--// =========================================================================
+
+local StudsController = {
+    LastClickAt = 0,
+    LastUpgradeAt = 0,
+    LastTreeBuyAt = 0,
+    LastResetFireAt = {},
+}
+
+function StudsController:IsUnlocked()
+    local hs = LocalPlayer and LocalPlayer:FindFirstChild("HiddenStats")
+    local sc = getStudConfig()
+    return sc.read(hs, "Reboot") >= sc.REQUIRED_REBOOT
+end
+
+function StudsController:GetStatus()
+    local sc = getStudConfig()
+    local hs = LocalPlayer and LocalPlayer:FindFirstChild("HiddenStats")
+    local ownedDesert = LocalPlayer and LocalPlayer:FindFirstChild("OwnedDesertButtons")
+    local ownedCactus = LocalPlayer and LocalPlayer:FindFirstChild("OwnedCactusButtons")
+    local reboot = sc.read(hs, "Reboot")
+    local unlocked = reboot >= sc.REQUIRED_REBOOT
+    local studs = sc.read(hs, "Studs")
+    local studLv = sc.read(hs, "StudLevel")
+    local studXP = sc.read(hs, "StudXP")
+    local studify = sc.read(hs, "Studify")
+    local sandStuds = sc.read(hs, "SandStuds")
+    local cactus = sc.read(hs, "Cactus")
+    local snowstorm = sc.read(hs, "Snowstorm")
+    local singularity = sc.read(hs, "Singularity")
+
+    local gainLv = sc.read(hs, "StudGainLevel")
+    local multLv = sc.read(hs, "StudMultiplierLevel")
+    local cdLv = sc.read(hs, "StudCooldownLevel")
+    local gainMax = sc.getMaxLevel("StudGain", hs)
+    local multMax = sc.getMaxLevel("StudMultiplier", hs)
+    local cdMax = sc.getMaxLevel("StudCooldown", hs)
+
+    local desertOwned = ownedDesert and #ownedDesert:GetChildren() or 0
+    local cactusOwned = ownedCactus and #ownedCactus:GetChildren() or 0
+
+    return {
+        unlocked = unlocked,
+        reboot = reboot,
+        requiredReboot = sc.REQUIRED_REBOOT,
+        studs = studs,
+        studsPerClick = hs and sc.getStudsPerClick(hs) or 0,
+        cooldown = sc.getCooldown(cdLv),
+        studLevel = studLv,
+        studXP = studXP,
+        xpGoal = sc.getXpGoal(studLv),
+        gainLv = gainLv,
+        gainMax = gainMax,
+        gainCost = gainLv < gainMax and sc.getCost("StudGain", gainLv) or nil,
+        multLv = multLv,
+        multMax = multMax,
+        multCost = multLv < multMax and sc.getCost("StudMultiplier", multLv) or nil,
+        cdLv = cdLv,
+        cdMax = cdMax,
+        cdCost = cdLv < cdMax and sc.getCost("StudCooldown", cdLv) or nil,
+        studify = studify,
+        maxStudify = sc.MAX_STUDIFY,
+        nextStudifyCost = sc.getStudifyCost(studify),
+        sandStuds = sandStuds,
+        sandPerSec = hs and sc.getSandPerSecond(hs, ownedDesert) or 0,
+        cactus = cactus,
+        cactusGain = sc.getCactusGain(ownedCactus),
+        cactusCost = sc.CACTUS_RESET_COST,
+        cactusUnlocked = hs and sc.isCactusUnlocked(hs) or false,
+        snowstorm = snowstorm,
+        canSnowstorm = hs and sc.canSnowstorm(hs) or false,
+        singularity = singularity,
+        canSingularity = hs and sc.canSingularity(hs, ownedCactus) or false,
+        desertUnlocked = unlocked and studify >= sc.DESERT_REQUIRED_STUDIFY,
+        desertOwned = desertOwned,
+        cactusOwned = cactusOwned,
+    }
+end
+
+function StudsController:ClickOnce()
+    if not self:IsUnlocked() then
+        return false, "Locked (Requires Reboot 10)"
+    end
+    local events = ReplicatedStorage:FindFirstChild("Events")
+    local rem = events and events:FindFirstChild("StudClick")
+    if not rem or not rem:IsA("RemoteEvent") then
+        return false, "StudClick remote missing"
+    end
+    local ok, err = SafeUtils.safeFireServer(rem)
+    if ok then
+        self.LastClickAt = os.clock()
+        State.SessionStudClicks += 1
+        State.LastStudAction = "StudClick"
+        return true, "Clicked Stud"
+    end
+    return false, tostring(err)
+end
+
+function StudsController:StepClick()
+    if not State.Running or not Config.AutoStudClick or not self:IsUnlocked() then
+        return false
+    end
+    local sc = getStudConfig()
+    local hs = LocalPlayer and LocalPlayer:FindFirstChild("HiddenStats")
+    local cd = sc.getCooldown(sc.read(hs, "StudCooldownLevel"))
+    local extra = math.clamp(tonumber(Config.StudClickExtraDelay) or 0.02, 0, 0.5)
+    local interval = math.max(0.05, cd + extra)
+    if (os.clock() - self.LastClickAt) >= interval then
+        return self:ClickOnce()
+    end
+    return false
+end
+
+function StudsController:ShouldHoldForStudify(studs, studify)
+    local pct = math.clamp(tonumber(Config.StudifySaveThresholdPct) or 0, 0, 100)
+    if pct <= 0 then
+        return false
+    end
+    local sc = getStudConfig()
+    if studify >= sc.MAX_STUDIFY then
+        return false
+    end
+    local nextCost = sc.getStudifyCost(studify)
+    if not nextCost or nextCost <= 0 then
+        return false
+    end
+    return studs >= (nextCost * (pct / 100))
+end
+
+local STUD_PRIORITY_RANK = {
+    ["Cooldown > Mult > Gain"] = { StudCooldown = 1, StudMultiplier = 2, StudGain = 3 },
+    ["Mult > Gain > Cooldown"] = { StudMultiplier = 1, StudGain = 2, StudCooldown = 3 },
+    ["Gain > Mult > Cooldown"] = { StudGain = 1, StudMultiplier = 2, StudCooldown = 3 },
+}
+
+function StudsController:GetAffordableBoardUpgrades()
+    if not self:IsUnlocked() then
+        return {}
+    end
+    local sc = getStudConfig()
+    local hs = LocalPlayer and LocalPlayer:FindFirstChild("HiddenStats")
+    if not hs then
+        return {}
+    end
+    local studs = sc.read(hs, "Studs")
+    local out = {}
+    for _, id in ipairs(sc.UpgradeOrder) do
+        if Config.EnabledStudUpgrades[id] ~= false then
+            local upg = sc.Upgrades[id]
+            local lv = sc.read(hs, upg.LevelStat)
+            local maxLv = sc.getMaxLevel(id, hs)
+            if lv < maxLv then
+                local cost = sc.getCost(id, lv)
+                if studs >= cost then
+                    table.insert(out, {
+                        id = id,
+                        level = lv,
+                        maxLevel = maxLv,
+                        cost = cost,
+                    })
+                end
+            end
+        end
+    end
+
+    local prio = Config.StudUpgradePriority or "Cooldown > Mult > Gain"
+    local rankMap = STUD_PRIORITY_RANK[prio]
+    table.sort(out, function(a, b)
+        if prio == "Cheapest" or not rankMap then
+            if a.cost ~= b.cost then
+                return a.cost < b.cost
+            end
+            return a.id < b.id
+        end
+        local ra = rankMap[a.id] or 99
+        local rb = rankMap[b.id] or 99
+        if ra ~= rb then
+            return ra < rb
+        end
+        return a.cost < b.cost
+    end)
+    return out
+end
+
+function StudsController:BuyBoardUpgradesOnce(ignoreSaveThreshold)
+    if not self:IsUnlocked() then
+        return false, "Locked (Requires Reboot 10)"
+    end
+    local sc = getStudConfig()
+    local hs = LocalPlayer and LocalPlayer:FindFirstChild("HiddenStats")
+    if not hs then
+        return false, "HiddenStats missing"
+    end
+    if not ignoreSaveThreshold and self:ShouldHoldForStudify(sc.read(hs, "Studs"), sc.read(hs, "Studify")) then
+        return false, "Holding Studs for Studify"
+    end
+    local affordable = self:GetAffordableBoardUpgrades()
+    if #affordable == 0 then
+        return false, "No affordable Stud board upgrades"
+    end
+    local events = ReplicatedStorage:FindFirstChild("Events")
+    local rem = events and events:FindFirstChild("StudUpgrade")
+    if not rem or not rem:IsA("RemoteEvent") then
+        return false, "StudUpgrade remote missing"
+    end
+    local top = affordable[1]
+    local buyMax = Config.StudUpgradeBuyMax == true
+    local ok, err = SafeUtils.safeFireServer(rem, top.id, buyMax)
+    if ok then
+        self.LastUpgradeAt = os.clock()
+        State.SessionStudUpgrades += 1
+        local msg = string.format("StudUpgrade: %s (%s)", top.id, buyMax and "Max" or "x1")
+        State.LastStudAction = msg
+        logActivity(msg)
+        return true, msg
+    end
+    return false, tostring(err)
+end
+
+function StudsController:BuyStudTreesOnce()
+    if not self:IsUnlocked() then
+        return 0
+    end
+    local now = os.clock()
+    local snapshot = GameState:GetSnapshot()
+    UpgradeAutobuyer:ReconcileAttempts(snapshot, now)
+
+    local scopedCfg = SafeUtils.shallowCopy(Config)
+    scopedCfg.EnabledTrees = {
+        Desert = Config.EnabledTrees.Desert ~= false,
+        Cactus = Config.EnabledTrees.Cactus ~= false,
+    }
+    local plan = PurchasePolicy.Evaluate(snapshot, scopedCfg, State.NodeAttempts, now)
+    local maxBuys = math.max(1, math.floor(tonumber(Config.MaxBuysPerTick) or 10))
+    local fired = 0
+    for _, node in ipairs(plan.nearby) do
+        if fired >= maxBuys then
+            break
+        end
+        if UpgradeAutobuyer:FireNode(node, now) then
+            fired += 1
+            local msg = string.format("Buy [%s] %s (%s)", node.treeId, node.title, node.price == 0 and "Free" or SafeUtils.formatNumber(node.price))
+            State.LastStudAction = msg
+            logActivity(msg)
+        end
+    end
+    if fired == 0 and Config.AutoTP and #plan.far > 0 then
+        local target = plan.far[1]
+        local hrp = GameState:GetPlayerRoot()
+        if hrp and target.position then
+            if not State.MovedByAutoTP then
+                State.OriginCFrame = hrp.CFrame
+                State.MovedByAutoTP = true
+            end
+            hrp.CFrame = CFrame.new(target.position + Vector3.new(0, 4, 0))
+            local settle = math.clamp(tonumber(Config.ApproachSettleDelay) or 0.08, 0, 0.5)
+            if settle > 0 then
+                task.wait(settle)
+            end
+            if UpgradeAutobuyer:FireNode(target, os.clock()) then
+                fired += 1
+                local msg = string.format("TP+Buy [%s] %s", target.treeId, target.title)
+                State.LastStudAction = msg
+                logActivity(msg)
+            end
+        end
+    end
+    self.LastTreeBuyAt = now
+    return fired
+end
+
+function StudsController:HasAffordableTreeNode(treeId, snapshot)
+    snapshot = snapshot or GameState:GetSnapshot()
+    for _, node in ipairs(snapshot.nodes) do
+        if node.treeId == treeId and not node.owned and not node.isResetTrigger and node.unlocked then
+            local bal = snapshot.currencies[node.currency] or 0
+            if node.price == 0 or bal >= node.price then
+                return true
+            end
+        end
+    end
+    return false
+end
+
+local function clearStudBranchAttempts(treePrefix)
+    for key, _ in pairs(State.NodeAttempts) do
+        if string.sub(key, 1, #treePrefix) == treePrefix then
+            State.NodeAttempts[key] = nil
+        end
+    end
+end
+
+function StudsController:TriggerStudify(force)
+    if not self:IsUnlocked() then
+        return false, "Locked (Requires Reboot 10)"
+    end
+    local sc = getStudConfig()
+    local hs = LocalPlayer and LocalPlayer:FindFirstChild("HiddenStats")
+    local studify = sc.read(hs, "Studify")
+    if studify >= sc.MAX_STUDIFY then
+        return false, "Studify already maxed"
+    end
+    local nextCost = sc.getStudifyCost(studify)
+    if not force and (not nextCost or sc.read(hs, "Studs") < nextCost) then
+        return false, "Not enough Studs for Studify"
+    end
+    local events = ReplicatedStorage:FindFirstChild("Events")
+    local rem = events and events:FindFirstChild("StudifyRequest")
+    if not rem or not rem:IsA("RemoteEvent") then
+        return false, "StudifyRequest remote missing"
+    end
+    local ok, err = SafeUtils.safeFireServer(rem)
+    if ok then
+        local now = os.clock()
+        self.LastResetFireAt.Studify = now
+        State.LastResetAtByBranch.Studs = now
+        clearStudBranchAttempts("Desert:")
+        State.LastStudAction = "Triggered Studify"
+        logActivity("Triggered Studs Reset: Studify")
+        return true, "Triggered Studify"
+    end
+    return false, tostring(err)
+end
+
+function StudsController:TriggerCactus(force)
+    if not self:IsUnlocked() then
+        return false, "Locked (Requires Reboot 10)"
+    end
+    local sc = getStudConfig()
+    local hs = LocalPlayer and LocalPlayer:FindFirstChild("HiddenStats")
+    if not force then
+        if not sc.isCactusUnlocked(hs) then
+            return false, "Cactus reset locked (requires Snowstorm + Studify 7)"
+        end
+        if sc.read(hs, "SandStuds") < sc.CACTUS_RESET_COST then
+            return false, "Not enough SandStuds (need 100M)"
+        end
+    end
+    local cb = Workspace:FindFirstChild("CactusButtons")
+    local btn = cb and cb:FindFirstChild("CactusButton")
+    local cd = btn and (btn:FindFirstChildOfClass("ClickDetector") or btn:FindFirstChildWhichIsA("ClickDetector", true))
+    if not cd then
+        return false, "CactusButton ClickDetector missing/not streamed"
+    end
+    local ok, err = SafeUtils.safeFireClickDetector(cd, 0)
+    if ok then
+        local now = os.clock()
+        self.LastResetFireAt.Cactus = now
+        State.LastResetAtByBranch.Studs = now
+        clearStudBranchAttempts("Desert:")
+        State.LastStudAction = "Triggered Cactus Reset"
+        logActivity("Triggered Studs Reset: Cactus")
+        return true, "Triggered Cactus Reset"
+    end
+    return false, tostring(err)
+end
+
+function StudsController:TriggerSnowstorm(force)
+    if not self:IsUnlocked() then
+        return false, "Locked (Requires Reboot 10)"
+    end
+    local sc = getStudConfig()
+    local hs = LocalPlayer and LocalPlayer:FindFirstChild("HiddenStats")
+    if not force and not sc.canSnowstorm(hs) then
+        return false, "Snowstorm unavailable (already done or Studify < 10)"
+    end
+    local events = ReplicatedStorage:FindFirstChild("Events")
+    local rem = events and events:FindFirstChild("SnowstormRequest")
+    if not rem or not rem:IsA("RemoteEvent") then
+        return false, "SnowstormRequest remote missing"
+    end
+    local ok, err = SafeUtils.safeFireServer(rem)
+    if ok then
+        local now = os.clock()
+        self.LastResetFireAt.Snowstorm = now
+        State.LastResetAtByBranch.Studs = now
+        clearStudBranchAttempts("Desert:")
+        State.LastStudAction = "Triggered Snowstorm"
+        logActivity("Triggered Studs Reset: Snowstorm")
+        return true, "Triggered Snowstorm"
+    end
+    return false, tostring(err)
+end
+
+function StudsController:TriggerSingularity(force)
+    if not self:IsUnlocked() then
+        return false, "Locked (Requires Reboot 10)"
+    end
+    local sc = getStudConfig()
+    local hs = LocalPlayer and LocalPlayer:FindFirstChild("HiddenStats")
+    local ownedCactus = LocalPlayer and LocalPlayer:FindFirstChild("OwnedCactusButtons")
+    if not force and not sc.canSingularity(hs, ownedCactus) then
+        return false, "Singularity unavailable (requires Cactus Button8)"
+    end
+    local events = ReplicatedStorage:FindFirstChild("Events")
+    local rem = events and events:FindFirstChild("SingularityRequest")
+    if not rem or not rem:IsA("RemoteEvent") then
+        return false, "SingularityRequest remote missing"
+    end
+    local ok, err = SafeUtils.safeFireServer(rem)
+    if ok then
+        local now = os.clock()
+        self.LastResetFireAt.Singularity = now
+        State.LastResetAtByBranch.Studs = now
+        clearStudBranchAttempts("Desert:")
+        clearStudBranchAttempts("Cactus:")
+        State.LastStudAction = "Triggered Singularity"
+        logActivity("Triggered Studs Reset: Singularity")
+        return true, "Triggered Singularity"
+    end
+    return false, tostring(err)
+end
+
+function StudsController:GetResetCooldown(layerId)
+    local map = Config.StudResetCooldowns
+    local raw = type(map) == "table" and map[layerId] or nil
+    if raw == nil then
+        raw = Config.StudResetCooldown
+    end
+    return math.max(0.5, tonumber(raw) or 1.5)
+end
+
+function StudsController:Step()
+    if not State.Running or not self:IsUnlocked() then
+        return
+    end
+    local now = os.clock()
+
+    if Config.AutoStudUpgrades and (now - self.LastUpgradeAt) >= 0.15 then
+        self:BuyBoardUpgradesOnce(false)
+    end
+
+    if Config.AutoBuyStudTrees and not Config.AutoBuyEnabled and (now - self.LastTreeBuyAt) >= 0.2 then
+        self:BuyStudTreesOnce()
+    end
+
+    local anyReset = Config.AutoSingularity or Config.AutoSnowstorm or Config.AutoStudify or Config.AutoCactusReset
+    if not anyReset then
+        return
+    end
+
+    local snapshot = nil
+    local function getSnap()
+        if not snapshot then
+            snapshot = GameState:GetSnapshot()
+        end
+        return snapshot
+    end
+
+    if Config.AutoSingularity and (now - (self.LastResetFireAt.Singularity or 0)) >= self:GetResetCooldown("Singularity") then
+        if self:TriggerSingularity(false) then
+            return
+        end
+    end
+
+    if Config.AutoSnowstorm and (now - (self.LastResetFireAt.Snowstorm or 0)) >= self:GetResetCooldown("Snowstorm") then
+        if self:TriggerSnowstorm(false) then
+            return
+        end
+    end
+
+    if Config.AutoStudify and (now - (self.LastResetFireAt.Studify or 0)) >= self:GetResetCooldown("Studify") then
+        local blockedByDesert = Config.StudifyWaitForDesert and self:HasAffordableTreeNode("Desert", getSnap())
+        if not blockedByDesert and self:TriggerStudify(false) then
+            return
+        end
+    end
+
+    if Config.AutoCactusReset and (now - (self.LastResetFireAt.Cactus or 0)) >= self:GetResetCooldown("Cactus") then
+        local blockedByDesert = Config.CactusWaitForDesert and self:HasAffordableTreeNode("Desert", getSnap())
+        if not blockedByDesert then
+            self:TriggerCactus(false)
+        end
+    end
+end
+
+--// =========================================================================
+--// 7C. EVENTS CONTROLLER (1M EVENT & HALLOWEEN EVENT)
+--// =========================================================================
+
+local EventsController = {
+    LastTreeBuyAt = { Million = 0, Halloween = 0 },
+    LastResetFireAt = {},
+}
+
+local function clearBranchNodeAttempts(prefix)
+    for key, _ in pairs(State.NodeAttempts) do
+        if string.sub(key, 1, #prefix) == prefix then
+            State.NodeAttempts[key] = nil
+        end
+    end
+end
+
+function EventsController:GetResetCooldown(layerId)
+    local map = Config.EventResetCooldowns
+    local raw = type(map) == "table" and map[layerId] or nil
+    return math.max(0.5, tonumber(raw) or 1.5)
+end
+
+function EventsController:GetPendingCcuGain()
+    if type(State.Rates.CcuGain) == "number" and State.Rates.CcuGain > 0 then
+        return State.Rates.CcuGain
+    end
+    local mb = Workspace:FindFirstChild("MillionButtons")
+    local ccuBtn = mb and mb:FindFirstChild("CcuifyButton")
+    local btn = ccuBtn and ccuBtn:FindFirstChild("Button")
+    local sg = btn and btn:FindFirstChild("SurfaceGui")
+    local frame = sg and sg:FindFirstChild("Frame")
+    local inner = frame and frame:FindFirstChild("Frame")
+    local lbl = inner and inner:FindFirstChild("TextLabel")
+    if lbl and lbl:IsA("TextLabel") and type(lbl.Text) == "string" then
+        local numStr = string.match(lbl.Text, "%+([%d%.]+)")
+        local parsed = tonumber(numStr)
+        if parsed and parsed > 0 then
+            return parsed
+        end
+    end
+    return 0
+end
+
+function EventsController:GetMillionStatus(snapshot)
+    snapshot = snapshot or GameState:GetSnapshot()
+    local c = snapshot.currencies
+    local ownedM = snapshot.ownedByTree.Million or {}
+    local ts = snapshot.treeStats.Million or { owned = 0, total = 58 }
+    local nextUpdateCost = (c.Updates < #MILLION_UPDATE_COSTS) and MILLION_UPDATE_COSTS[c.Updates + 1] or nil
+    local sub = {
+        Visits = { owned = 0, total = 0 },
+        Likes = { owned = 0, total = 0 },
+        Ccu = { owned = 0, total = 0 },
+    }
+    for _, node in ipairs(snapshot.nodes) do
+        if node.treeId == "Million" and sub[node.currency] then
+            sub[node.currency].total += 1
+            if node.owned then
+                sub[node.currency].owned += 1
+            end
+        end
+    end
+    return {
+        visits = c.Visits,
+        visitsPerSec = State.Rates.Visits or 0,
+        likes = c.Likes,
+        likesPerSec = State.Rates.Likes or 0,
+        updates = c.Updates,
+        maxUpdates = #MILLION_UPDATE_COSTS,
+        nextUpdateCost = nextUpdateCost,
+        updateUnlocked = (ownedM["Button14"] == true or c.Updates > 0),
+        ccu = c.Ccu,
+        pendingCcuGain = self:GetPendingCcuGain(),
+        ccuifies = c.Ccuifies,
+        newGames = c.NewGames,
+        newGameUnlocked = (ownedM["Button26c"] == true),
+        owned = ts.owned,
+        total = ts.total,
+        subtrees = sub,
+    }
+end
+
+function EventsController:GetHalloweenStatus(snapshot)
+    snapshot = snapshot or GameState:GetSnapshot()
+    local c = snapshot.currencies
+    local ts = snapshot.treeStats.Halloween or { owned = 0, total = 63 }
+    local sub = {
+        Pumpkins = { owned = 0, total = 0 },
+        Zombies = { owned = 0, total = 0 },
+        Ghosts = { owned = 0, total = 0 },
+    }
+    for _, node in ipairs(snapshot.nodes) do
+        if node.treeId == "Halloween" and sub[node.currency] then
+            sub[node.currency].total += 1
+            if node.owned then
+                sub[node.currency].owned += 1
+            end
+        end
+    end
+    return {
+        pumpkins = c.Pumpkins,
+        pumpkinsPerSec = State.Rates.Pumpkins or 0,
+        zombies = c.Zombies,
+        ghosts = c.Ghosts,
+        halloweenLoop = c.HalloweenLoop,
+        owned = ts.owned,
+        total = ts.total,
+        subtrees = sub,
+    }
+end
+
+function EventsController:HasAffordableEventNode(treeId, snapshot)
+    snapshot = snapshot or GameState:GetSnapshot()
+    local scopedCfg = SafeUtils.shallowCopy(Config)
+    scopedCfg.EnabledTrees = {
+        Million = (treeId == "Million"),
+        Halloween = (treeId == "Halloween"),
+    }
+    local plan = PurchasePolicy.Evaluate(snapshot, scopedCfg, State.NodeAttempts, os.clock())
+    return (#plan.nearby + #plan.far) > 0
+end
+
+function EventsController:BuyEventTreeOnce(treeId)
+    local now = os.clock()
+    self.LastTreeBuyAt[treeId] = now
+    local snapshot = GameState:GetSnapshot()
+    UpgradeAutobuyer:ReconcileAttempts(snapshot, now)
+
+    local scopedCfg = SafeUtils.shallowCopy(Config)
+    scopedCfg.EnabledTrees = {
+        Million = (treeId == "Million"),
+        Halloween = (treeId == "Halloween"),
+    }
+    local plan = PurchasePolicy.Evaluate(snapshot, scopedCfg, State.NodeAttempts, now)
+    local maxBuys = math.max(1, math.floor(tonumber(Config.MaxBuysPerTick) or 10))
+    local fired = 0
+    for _, node in ipairs(plan.nearby) do
+        if fired >= maxBuys then
+            break
+        end
+        if UpgradeAutobuyer:FireNode(node, now) then
+            fired += 1
+            local msg = string.format("Buy [%s] %s (%s)", node.treeId, node.title, node.price == 0 and "Free" or SafeUtils.formatNumber(node.price))
+            State.LastEventAction = msg
+            logActivity(msg)
+        end
+    end
+    if fired == 0 and Config.AutoTP and #plan.far > 0 then
+        local target = plan.far[1]
+        local hrp = GameState:GetPlayerRoot()
+        if hrp and target.position then
+            if not State.MovedByAutoTP then
+                State.OriginCFrame = hrp.CFrame
+                State.MovedByAutoTP = true
+            end
+            hrp.CFrame = CFrame.new(target.position + Vector3.new(0, 4, 0))
+            local settle = math.clamp(tonumber(Config.ApproachSettleDelay) or 0.08, 0, 0.5)
+            if settle > 0 then
+                task.wait(settle)
+            end
+            if UpgradeAutobuyer:FireNode(target, os.clock()) then
+                fired += 1
+                local msg = string.format("TP+Buy [%s] %s", target.treeId, target.title)
+                State.LastEventAction = msg
+                logActivity(msg)
+            end
+        end
+    end
+    return fired
+end
+
+function EventsController:TriggerUpdate(force)
+    local cur = GameState:GetCurrencies()
+    local ownedM = getOwnedSet("OwnedMillionButtons")
+    if cur.Updates >= #MILLION_UPDATE_COSTS then
+        return false, "Updates already maxed (10/10)"
+    end
+    if not force then
+        if not ownedM["Button14"] and cur.Updates <= 0 then
+            return false, "Update locked (requires Button14)"
+        end
+        local reqVisits = MILLION_UPDATE_COSTS[cur.Updates + 1]
+        if not reqVisits or cur.Visits < reqVisits then
+            return false, string.format("Need %s Visits for Update %d", reqVisits and SafeUtils.formatNumber(reqVisits) or "?", cur.Updates + 1)
+        end
+    end
+    local events = ReplicatedStorage:FindFirstChild("Events")
+    local rem = events and events:FindFirstChild("UpdateRequest")
+    if not rem or not rem:IsA("RemoteEvent") then
+        return false, "UpdateRequest remote missing"
+    end
+    local ok, err = SafeUtils.safeFireServer(rem)
+    if ok then
+        local now = os.clock()
+        self.LastResetFireAt.Update = now
+        State.LastResetAtByBranch.Million = now
+        clearBranchNodeAttempts("Million:")
+        State.LastEventAction = "Triggered 1M Update"
+        logActivity("Triggered 1M Event: Update")
+        return true, "Triggered Update"
+    end
+    return false, tostring(err)
+end
+
+function EventsController:TriggerCcuify(force)
+    local cur = GameState:GetCurrencies()
+    local gain = self:GetPendingCcuGain()
+    if not force then
+        if cur.Updates < 10 and cur.Ccuifies < 1 then
+            return false, "CCU-Ify locked (requires Update 10)"
+        end
+        if cur.Visits < CCUIFY_MIN_VISITS and gain <= 0 then
+            return false, "Need 1Qd Visits for CCU-Ify"
+        end
+        local minGain = math.max(0, tonumber(Config.MinCcuifyGain) or 0)
+        if minGain > 0 and gain < minGain then
+            return false, string.format("Pending CCU (+%.2f) below min (%.2f)", gain, minGain)
+        end
+    end
+    local mb = Workspace:FindFirstChild("MillionButtons")
+    local btn = mb and mb:FindFirstChild("CcuifyButton")
+    local cd = btn and (btn:FindFirstChildOfClass("ClickDetector") or btn:FindFirstChildWhichIsA("ClickDetector", true))
+    if not cd then
+        return false, "CcuifyButton ClickDetector missing/not streamed"
+    end
+    local ok, err = SafeUtils.safeFireClickDetector(cd, 0)
+    if ok then
+        local now = os.clock()
+        self.LastResetFireAt.Ccuify = now
+        State.LastResetAtByBranch.Million = now
+        clearBranchNodeAttempts("Million:")
+        State.LastEventAction = "Triggered CCU-Ify"
+        logActivity("Triggered 1M Event: CCU-Ify")
+        return true, "Triggered CCU-Ify"
+    end
+    return false, tostring(err)
+end
+
+function EventsController:TriggerNewGame(force)
+    local ownedM = getOwnedSet("OwnedMillionButtons")
+    if not force and not ownedM["Button26c"] then
+        return false, "New Game locked (requires Button26c)"
+    end
+    local events = ReplicatedStorage:FindFirstChild("Events")
+    local rem = events and events:FindFirstChild("NewGameRequest")
+    if not rem or not rem:IsA("RemoteEvent") then
+        return false, "NewGameRequest remote missing"
+    end
+    local ok, err = SafeUtils.safeFireServer(rem)
+    if ok then
+        local now = os.clock()
+        self.LastResetFireAt.NewGame = now
+        State.LastResetAtByBranch.Million = now
+        clearBranchNodeAttempts("Million:")
+        State.LastEventAction = "Triggered New Game Loop"
+        logActivity("Triggered 1M Event: New Game")
+        return true, "Triggered New Game"
+    end
+    return false, tostring(err)
+end
+
+function EventsController:Step()
+    if not State.Running then
+        return
+    end
+    local now = os.clock()
+
+    if Config.AutoBuyMillionTree and not (Config.AutoBuyEnabled and Config.EnabledTrees.Million) then
+        if (now - (self.LastTreeBuyAt.Million or 0)) >= 0.2 then
+            self:BuyEventTreeOnce("Million")
+        end
+    end
+
+    if Config.AutoBuyHalloweenTree and not (Config.AutoBuyEnabled and Config.EnabledTrees.Halloween) then
+        if (now - (self.LastTreeBuyAt.Halloween or 0)) >= 0.2 then
+            self:BuyEventTreeOnce("Halloween")
+        end
+    end
+
+    local anyMillionReset = Config.AutoNewGame or Config.AutoCcuify or Config.AutoMillionUpdate
+    if not anyMillionReset then
+        return
+    end
+
+    local snapshot = nil
+    local function getSnap()
+        if not snapshot then
+            snapshot = GameState:GetSnapshot()
+        end
+        return snapshot
+    end
+
+    if Config.AutoNewGame and (now - (self.LastResetFireAt.NewGame or 0)) >= self:GetResetCooldown("NewGame") then
+        if self:TriggerNewGame(false) then
+            return
+        end
+    end
+
+    if Config.AutoCcuify and (now - (self.LastResetFireAt.Ccuify or 0)) >= self:GetResetCooldown("Ccuify") then
+        local blocked = Config.CcuifyWaitForUpgrades and self:HasAffordableEventNode("Million", getSnap())
+        if not blocked and self:TriggerCcuify(false) then
+            return
+        end
+    end
+
+    if Config.AutoMillionUpdate and (now - (self.LastResetFireAt.Update or 0)) >= self:GetResetCooldown("Update") then
+        local blocked = Config.MillionUpdateWaitForUpgrades and self:HasAffordableEventNode("Million", getSnap())
+        if not blocked then
+            self:TriggerUpdate(false)
         end
     end
 end
@@ -1415,9 +2792,16 @@ function MiscController:TeleportToZone(zoneName)
         local f = Workspace:FindFirstChild("ExtraButtons")
         local b = f and f:FindFirstChild("Button1")
         target = b and b:FindFirstChild("Button")
+    elseif zoneName == "Studs" then
+        target = tpFolder and tpFolder:FindFirstChild("TeleportPartStuds")
+    elseif zoneName == "1M Event" or zoneName == "Million" then
+        target = tpFolder and tpFolder:FindFirstChild("TeleportPart1Million")
     end
 
     if target and target:IsA("BasePart") then
+        if LocalPlayer and type(LocalPlayer.RequestStreamAroundAsync) == "function" then
+            pcall(LocalPlayer.RequestStreamAroundAsync, LocalPlayer, target.Position, 2)
+        end
         hrp.CFrame = target.CFrame + Vector3.new(0, 4, 0)
         logActivity("Teleported to " .. zoneName)
         return true
@@ -1656,6 +3040,19 @@ function ConfigManager:MergeIntoConfig(loaded)
                 fresh[k] = loaded[k]
             end
         end
+        -- Backward compatibility: migrate legacy scalar cooldowns into per-layer tables
+        if type(loaded.ResetLayerCooldowns) ~= "table" and type(loaded.ResetCooldownSeconds) == "number" then
+            local legacyCd = math.max(0, loaded.ResetCooldownSeconds)
+            for layerId, _ in pairs(fresh.ResetLayerCooldowns) do
+                fresh.ResetLayerCooldowns[layerId] = legacyCd
+            end
+        end
+        if type(loaded.StudResetCooldowns) ~= "table" and type(loaded.StudResetCooldown) == "number" then
+            local legacyStudCd = math.max(0.5, loaded.StudResetCooldown)
+            for layerId, _ in pairs(fresh.StudResetCooldowns) do
+                fresh.StudResetCooldowns[layerId] = legacyStudCd
+            end
+        end
     end
     for k, v in pairs(fresh) do
         Config[k] = v
@@ -1803,6 +3200,10 @@ local function bindGameEvents()
             UpdateAPPS = "AscensionPoints",
             UpdateMPS = "Matter",
             UpdatePumpsPS = "Pumpkins",
+            UpdateSandPS = "SandStuds",
+            UpdateVisitsPS = "Visits",
+            UpdateLikesPS = "Likes",
+            UpdateCcuGain = "CcuGain",
         }
         for remoteName, rateKey in pairs(rateMap) do
             local rem = events:FindFirstChild(remoteName)
@@ -1811,6 +3212,23 @@ local function bindGameEvents()
                     if type(val) == "number" then
                         State.Rates[rateKey] = val
                     end
+                end))
+            end
+        end
+
+        local resetAttemptClear = {
+            TriggerUpdate = "Million:",
+            TriggerCcuify = "Million:",
+            TriggerNewGame = "Million:",
+            TriggerZombie = "Halloween:",
+            TriggerGhost = "Halloween:",
+            TriggerHalloweenLoop = "Halloween:",
+        }
+        for remoteName, prefix in pairs(resetAttemptClear) do
+            local rem = events:FindFirstChild(remoteName)
+            if rem and rem:IsA("RemoteEvent") then
+                trackConn(rem.OnClientEvent:Connect(function()
+                    clearBranchNodeAttempts(prefix)
                 end))
             end
         end
@@ -1860,8 +3278,26 @@ local function startEngineLoops()
             pcall(function()
                 ResetLayerController:Step()
             end)
+            pcall(function()
+                StudsController:Step()
+            end)
+            pcall(function()
+                EventsController:Step()
+            end)
             local waitTime = math.clamp(tonumber(Config.ScanInterval) or 0.15, 0, 2.0)
             task.wait(waitTime)
+        end
+    end)
+
+    task.spawn(function()
+        local mySerial = State.RunSerial
+        while State.Running and State.RunSerial == mySerial do
+            if Config.AutoStudClick then
+                pcall(function()
+                    StudsController:StepClick()
+                end)
+            end
+            task.wait(0.05)
         end
     end)
 end
@@ -2129,14 +3565,6 @@ local function buildUI()
         Max = 300,
     }, function() return Config.ResetCountdownSeconds end, function(v) Config.ResetCountdownSeconds = v end)
 
-    registerSlider(TabReset, {
-        Title = "Cooldown Between Resets (s)",
-        Desc = "Minimum seconds between consecutive reset triggers.",
-        Step = 0.5,
-        Min = 0,
-        Max = 60,
-    }, function() return Config.ResetCooldownSeconds end, function(v) Config.ResetCooldownSeconds = v end)
-
     registerToggle(TabReset, {
         Title = "Require Buy Since Last Reset",
         Desc = "Only trigger a reset if at least 1 upgrade was bought since the last reset.",
@@ -2147,15 +3575,33 @@ local function buildUI()
         Desc = "Pause auto-reset while enabled upgrade trees still have affordable upgrades.",
     }, function() return Config.ResetWaitUntilNoUpgrades end, function(v) Config.ResetWaitUntilNoUpgrades = v end)
 
-    TabReset:Section({ Title = "Auto Reset Layers (All Off by Default)" })
+    TabReset:Section({ Title = "Auto Reset Layers (Separate Cooldowns, All Off by Default)" })
 
     for _, def in ipairs(RESET_LAYER_DEFS) do
         registerToggle(TabReset, {
             Title = def.label,
-            Desc = "Automatically trigger " .. def.id .. " when requirements & timer are met.",
+            Desc = "Automatically trigger " .. def.id .. " when requirements, timer & cooldown are met.",
         }, function() return Config.ResetLayers[def.id] == true end, function(v)
             Config.ResetLayers[def.id] = v
             ResetLayerController.LayerAttempts[def.id] = nil
+            if def.id == "Zombie" or def.id == "Ghost" or def.id == "HalloweenLoop" then
+                ConfigManager:RefreshAllWidgets()
+            end
+        end)
+
+        registerSlider(TabReset, {
+            Title = def.id .. " Cooldown (s)",
+            Desc = "Minimum seconds between consecutive " .. def.id .. " triggers.",
+            Step = 0.5,
+            Min = 0,
+            Max = 300,
+        }, function()
+            return ResetLayerController:GetLayerCooldown(def.id)
+        end, function(v)
+            Config.ResetLayerCooldowns[def.id] = v
+            if def.id == "Zombie" or def.id == "Ghost" or def.id == "HalloweenLoop" then
+                ConfigManager:RefreshAllWidgets()
+            end
         end)
 
         TabReset:Button({
@@ -2166,6 +3612,483 @@ local function buildUI()
                 WindUI:Notify({
                     Title = "Reset Layer",
                     Content = ok and ("Triggered " .. def.id) or (def.id .. " unavailable / not streamed"),
+                    Duration = 2.5,
+                })
+            end,
+        })
+    end
+
+    --// Tab 2B: Studs Automation
+    local TabStuds = Window:Tab({ Title = "Studs", Icon = "box" })
+    local studsStatusPara = TabStuds:Paragraph({
+        Title = "Studs Status",
+        Desc = "Loading...",
+    })
+
+    TabStuds:Section({ Title = "Stud Clicker" })
+
+    registerToggle(TabStuds, {
+        Title = "Auto Click Stud",
+        Desc = "Fires StudClick respecting StudCooldown + Extra Delay.",
+    }, function() return Config.AutoStudClick end, function(v)
+        Config.AutoStudClick = v
+        logActivity(v and "Auto Stud Click ENABLED" or "Auto Stud Click DISABLED")
+    end)
+
+    registerSlider(TabStuds, {
+        Title = "Click Extra Delay (s)",
+        Desc = "Safety buffer added on top of StudCooldown.",
+        Step = 0.01,
+        Min = 0,
+        Max = 0.50,
+    }, function() return Config.StudClickExtraDelay end, function(v) Config.StudClickExtraDelay = v end)
+
+    TabStuds:Button({
+        Title = "Click Stud Once",
+        Callback = function()
+            local ok, msg = StudsController:ClickOnce()
+            WindUI:Notify({ Title = "Stud Click", Content = tostring(msg), Duration = 2 })
+        end,
+    })
+
+    TabStuds:Button({
+        Title = "Teleport to Studs Zone",
+        Callback = function()
+            MiscController:TeleportToZone("Studs")
+        end,
+    })
+
+    TabStuds:Section({ Title = "Stud Board Upgrades" })
+
+    registerToggle(TabStuds, {
+        Title = "Auto Buy Stud Upgrades",
+        Desc = "Automatically buys StudGain, StudMultiplier, and StudCooldown.",
+    }, function() return Config.AutoStudUpgrades end, function(v) Config.AutoStudUpgrades = v end)
+
+    registerToggle(TabStuds, {
+        Title = "Use Buy Max",
+        Desc = "Passes max=true to StudUpgrade when buying board upgrades.",
+    }, function() return Config.StudUpgradeBuyMax end, function(v) Config.StudUpgradeBuyMax = v end)
+
+    registerDropdown(TabStuds, {
+        Title = "Upgrade Priority",
+        Desc = "Order in which Stud board upgrades are purchased.",
+        Values = { "Cooldown > Mult > Gain", "Cheapest", "Mult > Gain > Cooldown", "Gain > Mult > Cooldown" },
+    }, function() return Config.StudUpgradePriority end, function(v)
+        if type(v) == "string" then
+            Config.StudUpgradePriority = v
+        end
+    end)
+
+    local studUpgradeOrder = { "StudGain", "StudMultiplier", "StudCooldown" }
+    registerDropdown(TabStuds, {
+        Title = "Enabled Board Upgrades",
+        Desc = "Select which Stud board upgrades Auto Buy can purchase.",
+        Values = studUpgradeOrder,
+        Multi = true,
+        AllowNone = true,
+    }, function()
+        local selected = {}
+        for _, id in ipairs(studUpgradeOrder) do
+            if Config.EnabledStudUpgrades[id] ~= false then
+                table.insert(selected, id)
+            end
+        end
+        return selected
+    end, function(v)
+        local newMap = { StudGain = false, StudMultiplier = false, StudCooldown = false }
+        if type(v) == "table" then
+            for k, item in pairs(v) do
+                if type(item) == "string" and newMap[item] ~= nil then
+                    newMap[item] = true
+                elseif type(k) == "string" and item == true and newMap[k] ~= nil then
+                    newMap[k] = true
+                end
+            end
+        end
+        Config.EnabledStudUpgrades = newMap
+    end)
+
+    registerSlider(TabStuds, {
+        Title = "Hold Upgrades Near Studify (%)",
+        Desc = "Pause board upgrades once Studs reach this % of next Studify cost (0 = never hold).",
+        Step = 5,
+        Min = 0,
+        Max = 100,
+    }, function() return Config.StudifySaveThresholdPct end, function(v) Config.StudifySaveThresholdPct = v end)
+
+    TabStuds:Button({
+        Title = "Buy Stud Upgrades Once",
+        Callback = function()
+            local ok, msg = StudsController:BuyBoardUpgradesOnce(true)
+            WindUI:Notify({ Title = "Stud Upgrades", Content = tostring(msg), Duration = 2.5 })
+        end,
+    })
+
+    TabStuds:Section({ Title = "Desert & Cactus Trees" })
+
+    registerToggle(TabStuds, {
+        Title = "Auto Buy Desert & Cactus Trees",
+        Desc = "Standalone Desert/Cactus autobuyer when main Upgrade Autobuyer is off.",
+    }, function() return Config.AutoBuyStudTrees end, function(v) Config.AutoBuyStudTrees = v end)
+
+    TabStuds:Button({
+        Title = "Buy Desert & Cactus Once",
+        Callback = function()
+            local count = StudsController:BuyStudTreesOnce()
+            WindUI:Notify({ Title = "Stud Trees", Content = "Fired " .. tostring(count) .. " button(s).", Duration = 2.5 })
+        end,
+    })
+
+    TabStuds:Section({ Title = "Studs Resets (Separate Cooldowns, All Off by Default)" })
+
+    registerToggle(TabStuds, {
+        Title = "Auto Studify",
+        Desc = "Triggers StudifyRequest when Studs meet the next Studify tier cost.",
+    }, function() return Config.AutoStudify end, function(v) Config.AutoStudify = v end)
+
+    registerSlider(TabStuds, {
+        Title = "Studify Cooldown (s)",
+        Desc = "Minimum seconds between Studify triggers.",
+        Step = 0.5,
+        Min = 0.5,
+        Max = 300,
+    }, function() return StudsController:GetResetCooldown("Studify") end, function(v)
+        Config.StudResetCooldowns.Studify = v
+    end)
+
+    registerToggle(TabStuds, {
+        Title = "Studify: Wait for Affordable Desert Buttons",
+        Desc = "Delays Auto Studify while affordable Desert buttons remain.",
+    }, function() return Config.StudifyWaitForDesert end, function(v) Config.StudifyWaitForDesert = v end)
+
+    TabStuds:Button({
+        Title = "Trigger Studify Now",
+        Callback = function()
+            local ok, msg = StudsController:TriggerStudify(false)
+            WindUI:Notify({ Title = "Studify", Content = tostring(msg), Duration = 2.5 })
+        end,
+    })
+
+    registerToggle(TabStuds, {
+        Title = "Auto Cactus Reset",
+        Desc = "Clicks CactusButton when Snowstorm >= 1, Studify >= 7, and SandStuds >= 100M.",
+    }, function() return Config.AutoCactusReset end, function(v) Config.AutoCactusReset = v end)
+
+    registerSlider(TabStuds, {
+        Title = "Cactus Reset Cooldown (s)",
+        Desc = "Minimum seconds between Cactus reset triggers.",
+        Step = 0.5,
+        Min = 0.5,
+        Max = 300,
+    }, function() return StudsController:GetResetCooldown("Cactus") end, function(v)
+        Config.StudResetCooldowns.Cactus = v
+    end)
+
+    registerToggle(TabStuds, {
+        Title = "Cactus: Wait for Affordable Desert Buttons",
+        Desc = "Delays Auto Cactus Reset while affordable Desert buttons remain.",
+    }, function() return Config.CactusWaitForDesert end, function(v) Config.CactusWaitForDesert = v end)
+
+    TabStuds:Button({
+        Title = "Trigger Cactus Reset Now",
+        Callback = function()
+            local ok, msg = StudsController:TriggerCactus(false)
+            WindUI:Notify({ Title = "Cactus Reset", Content = tostring(msg), Duration = 2.5 })
+        end,
+    })
+
+    registerToggle(TabStuds, {
+        Title = "Auto Snowstorm",
+        Desc = "Triggers SnowstormRequest once Studify >= 10.",
+    }, function() return Config.AutoSnowstorm end, function(v) Config.AutoSnowstorm = v end)
+
+    registerSlider(TabStuds, {
+        Title = "Snowstorm Cooldown (s)",
+        Desc = "Minimum seconds between Snowstorm triggers.",
+        Step = 0.5,
+        Min = 0.5,
+        Max = 300,
+    }, function() return StudsController:GetResetCooldown("Snowstorm") end, function(v)
+        Config.StudResetCooldowns.Snowstorm = v
+    end)
+
+    TabStuds:Button({
+        Title = "Trigger Snowstorm Now",
+        Callback = function()
+            local ok, msg = StudsController:TriggerSnowstorm(false)
+            WindUI:Notify({ Title = "Snowstorm", Content = tostring(msg), Duration = 2.5 })
+        end,
+    })
+
+    registerToggle(TabStuds, {
+        Title = "Auto Singularity (Full Main + Studs Reset)",
+        Desc = "WARNING: Wipes Main + Studs stats/folders when Cactus Button8 is owned!",
+    }, function() return Config.AutoSingularity end, function(v) Config.AutoSingularity = v end)
+
+    registerSlider(TabStuds, {
+        Title = "Singularity Cooldown (s)",
+        Desc = "Minimum seconds between Singularity triggers.",
+        Step = 0.5,
+        Min = 0.5,
+        Max = 300,
+    }, function() return StudsController:GetResetCooldown("Singularity") end, function(v)
+        Config.StudResetCooldowns.Singularity = v
+    end)
+
+    TabStuds:Button({
+        Title = "Trigger Singularity Now",
+        Desc = "Requires Cactus Button8 (resets Main + Studs).",
+        Callback = function()
+            local ok, msg = StudsController:TriggerSingularity(false)
+            WindUI:Notify({ Title = "Singularity", Content = tostring(msg), Duration = 3 })
+        end,
+    })
+
+    --// Tab 2C: Events (1M Event & Halloween Event)
+    local TabEvents = Window:Tab({ Title = "Events", Icon = "gift" })
+    local millionStatusPara = TabEvents:Paragraph({ Title = "1M Event Status", Desc = "Loading..." })
+
+    TabEvents:Section({ Title = "1M Visits Event" })
+
+    TabEvents:Button({
+        Title = "Teleport to 1M Event Zone",
+        Callback = function()
+            MiscController:TeleportToZone("1M Event")
+        end,
+    })
+
+    registerToggle(TabEvents, {
+        Title = "Auto Buy 1M Event Upgrades",
+        Desc = "Standalone 1M Event autobuyer (Visits, Likes, CCU) when main Upgrade Autobuyer is off.",
+    }, function() return Config.AutoBuyMillionTree end, function(v)
+        Config.AutoBuyMillionTree = v
+        logActivity(v and "1M Event Autobuyer ENABLED" or "1M Event Autobuyer DISABLED")
+    end)
+
+    local millionSubtreeOrder = { "Visits", "Likes", "Ccu" }
+    registerDropdown(TabEvents, {
+        Title = "Enabled 1M Subtrees",
+        Desc = "Select which 1M Event subtrees can be purchased.",
+        Values = millionSubtreeOrder,
+        Multi = true,
+        AllowNone = true,
+    }, function()
+        local selected = {}
+        for _, id in ipairs(millionSubtreeOrder) do
+            if Config.EnabledMillionSubtrees[id] ~= false then
+                table.insert(selected, id)
+            end
+        end
+        return selected
+    end, function(v)
+        local newMap = { Visits = false, Likes = false, Ccu = false }
+        if type(v) == "table" then
+            for k, item in pairs(v) do
+                if type(item) == "string" and newMap[item] ~= nil then
+                    newMap[item] = true
+                elseif type(k) == "string" and item == true and newMap[k] ~= nil then
+                    newMap[k] = true
+                end
+            end
+        end
+        Config.EnabledMillionSubtrees = newMap
+    end)
+
+    TabEvents:Button({
+        Title = "Buy 1M Event Upgrades Once",
+        Callback = function()
+            local count = EventsController:BuyEventTreeOnce("Million")
+            WindUI:Notify({ Title = "1M Event", Content = "Fired " .. tostring(count) .. " upgrade(s).", Duration = 2.5 })
+        end,
+    })
+
+    TabEvents:Section({ Title = "1M Event Resets (Separate Cooldowns)" })
+
+    registerToggle(TabEvents, {
+        Title = "Auto Update (0 -> 10)",
+        Desc = "Triggers UpdateRequest when Visits meet the next Update cost.",
+    }, function() return Config.AutoMillionUpdate end, function(v) Config.AutoMillionUpdate = v end)
+
+    registerSlider(TabEvents, {
+        Title = "Update Cooldown (s)",
+        Desc = "Minimum seconds between Update triggers.",
+        Step = 0.5,
+        Min = 0.5,
+        Max = 300,
+    }, function() return EventsController:GetResetCooldown("Update") end, function(v)
+        Config.EventResetCooldowns.Update = v
+    end)
+
+    registerToggle(TabEvents, {
+        Title = "Update: Wait for Affordable 1M Upgrades",
+        Desc = "Delays Auto Update while affordable 1M Event upgrades remain.",
+    }, function() return Config.MillionUpdateWaitForUpgrades end, function(v) Config.MillionUpdateWaitForUpgrades = v end)
+
+    TabEvents:Button({
+        Title = "Trigger Update Now",
+        Callback = function()
+            local ok, msg = EventsController:TriggerUpdate(false)
+            WindUI:Notify({ Title = "1M Update", Content = tostring(msg), Duration = 2.5 })
+        end,
+    })
+
+    registerToggle(TabEvents, {
+        Title = "Auto CCU-Ify",
+        Desc = "Clicks CcuifyButton when Update 10 is reached and CCU gain meets threshold.",
+    }, function() return Config.AutoCcuify end, function(v) Config.AutoCcuify = v end)
+
+    registerSlider(TabEvents, {
+        Title = "CCU-Ify Cooldown (s)",
+        Desc = "Minimum seconds between CCU-Ify triggers.",
+        Step = 0.5,
+        Min = 0.5,
+        Max = 300,
+    }, function() return EventsController:GetResetCooldown("Ccuify") end, function(v)
+        Config.EventResetCooldowns.Ccuify = v
+    end)
+
+    registerSlider(TabEvents, {
+        Title = "CCU-Ify Minimum Gain (CCU)",
+        Desc = "Wait until pending +CCU reaches this amount (0 = trigger as soon as eligible).",
+        Step = 0.5,
+        Min = 0,
+        Max = 500,
+    }, function() return Config.MinCcuifyGain end, function(v) Config.MinCcuifyGain = v end)
+
+    registerToggle(TabEvents, {
+        Title = "CCU-Ify: Wait for Affordable 1M Upgrades",
+        Desc = "Delays Auto CCU-Ify while affordable 1M Event upgrades remain.",
+    }, function() return Config.CcuifyWaitForUpgrades end, function(v) Config.CcuifyWaitForUpgrades = v end)
+
+    TabEvents:Button({
+        Title = "Trigger CCU-Ify Now",
+        Callback = function()
+            local ok, msg = EventsController:TriggerCcuify(false)
+            WindUI:Notify({ Title = "CCU-Ify", Content = tostring(msg), Duration = 2.5 })
+        end,
+    })
+
+    registerToggle(TabEvents, {
+        Title = "Auto New Game Loop",
+        Desc = "Triggers NewGameRequest when CCU Button26c is owned.",
+    }, function() return Config.AutoNewGame end, function(v) Config.AutoNewGame = v end)
+
+    registerSlider(TabEvents, {
+        Title = "New Game Cooldown (s)",
+        Desc = "Minimum seconds between New Game Loop triggers.",
+        Step = 0.5,
+        Min = 0.5,
+        Max = 300,
+    }, function() return EventsController:GetResetCooldown("NewGame") end, function(v)
+        Config.EventResetCooldowns.NewGame = v
+    end)
+
+    TabEvents:Button({
+        Title = "Trigger New Game Now",
+        Callback = function()
+            local ok, msg = EventsController:TriggerNewGame(false)
+            WindUI:Notify({ Title = "New Game", Content = tostring(msg), Duration = 2.5 })
+        end,
+    })
+
+    local halloweenStatusPara = TabEvents:Paragraph({ Title = "Halloween Event Status", Desc = "Loading..." })
+    TabEvents:Section({ Title = "Halloween Event" })
+
+    TabEvents:Button({
+        Title = "Teleport to Halloween Zone",
+        Callback = function()
+            MiscController:TeleportToZone("Halloween")
+        end,
+    })
+
+    registerToggle(TabEvents, {
+        Title = "Auto Buy Halloween Upgrades",
+        Desc = "Standalone Halloween autobuyer (Pumpkins, Zombies, Ghosts) when main Autobuyer is off.",
+    }, function() return Config.AutoBuyHalloweenTree end, function(v)
+        Config.AutoBuyHalloweenTree = v
+        logActivity(v and "Halloween Autobuyer ENABLED" or "Halloween Autobuyer DISABLED")
+    end)
+
+    local halloweenSubtreeOrder = { "Pumpkins", "Zombies", "Ghosts" }
+    registerDropdown(TabEvents, {
+        Title = "Enabled Halloween Subtrees",
+        Desc = "Select which Halloween subtrees can be purchased.",
+        Values = halloweenSubtreeOrder,
+        Multi = true,
+        AllowNone = true,
+    }, function()
+        local selected = {}
+        for _, id in ipairs(halloweenSubtreeOrder) do
+            if Config.EnabledHalloweenSubtrees[id] ~= false then
+                table.insert(selected, id)
+            end
+        end
+        return selected
+    end, function(v)
+        local newMap = { Pumpkins = false, Zombies = false, Ghosts = false }
+        if type(v) == "table" then
+            for k, item in pairs(v) do
+                if type(item) == "string" and newMap[item] ~= nil then
+                    newMap[item] = true
+                elseif type(k) == "string" and item == true and newMap[k] ~= nil then
+                    newMap[k] = true
+                end
+            end
+        end
+        Config.EnabledHalloweenSubtrees = newMap
+    end)
+
+    TabEvents:Button({
+        Title = "Buy Halloween Upgrades Once",
+        Callback = function()
+            local count = EventsController:BuyEventTreeOnce("Halloween")
+            WindUI:Notify({ Title = "Halloween", Content = "Fired " .. tostring(count) .. " upgrade(s).", Duration = 2.5 })
+        end,
+    })
+
+    TabEvents:Section({ Title = "Halloween Resets (Synced & Separate Cooldowns)" })
+
+    registerToggle(TabEvents, {
+        Title = "Halloween: Bypass Global Countdown Timer",
+        Desc = "Ignore Reset Countdown Seconds and Require Buy for Zombie, Ghost, and HalloweenLoop.",
+    }, function() return Config.HalloweenBypassGlobalTimer end, function(v) Config.HalloweenBypassGlobalTimer = v end)
+
+    local halloweenResetDefs = {
+        { id = "Zombie", label = "Auto Zombify" },
+        { id = "Ghost", label = "Auto Ghost" },
+        { id = "HalloweenLoop", label = "Auto Halloween Loop" },
+    }
+    for _, hDef in ipairs(halloweenResetDefs) do
+        registerToggle(TabEvents, {
+            Title = hDef.label,
+            Desc = "Synced with Reset Layers tab; triggers " .. hDef.id .. " on its own cooldown.",
+        }, function() return Config.ResetLayers[hDef.id] == true end, function(v)
+            Config.ResetLayers[hDef.id] = v
+            ResetLayerController.LayerAttempts[hDef.id] = nil
+            ConfigManager:RefreshAllWidgets()
+        end)
+
+        registerSlider(TabEvents, {
+            Title = hDef.id .. " Cooldown (s)",
+            Desc = "Minimum seconds between consecutive " .. hDef.id .. " triggers.",
+            Step = 0.5,
+            Min = 0,
+            Max = 300,
+        }, function()
+            return ResetLayerController:GetLayerCooldown(hDef.id)
+        end, function(v)
+            Config.ResetLayerCooldowns[hDef.id] = v
+            ConfigManager:RefreshAllWidgets()
+        end)
+
+        TabEvents:Button({
+            Title = "Trigger " .. hDef.id .. " Now",
+            Callback = function()
+                local ok = ResetLayerController:FireLayer(hDef.id)
+                WindUI:Notify({
+                    Title = "Halloween Reset",
+                    Content = ok and ("Triggered " .. hDef.id) or (hDef.id .. " unavailable / not streamed"),
                     Duration = 2.5,
                 })
             end,
@@ -2196,7 +4119,7 @@ local function buildUI()
     local selectedZone = "Spawn"
     TabMisc:Dropdown({
         Title = "Select Zone",
-        Values = { "Spawn", "Extra", "Rebirth", "Sacrifice", "Ascension", "Blackhole", "Halloween" },
+        Values = { "Spawn", "Extra", "Rebirth", "Sacrifice", "Ascension", "Blackhole", "Halloween", "1M Event", "Studs" },
         Value = "Spawn",
         Callback = function(v)
             if type(v) == "string" then
@@ -2389,14 +4312,66 @@ local function buildUI()
 
                 if statusCurrPara and type(statusCurrPara.SetDesc) == "function" then
                     statusCurrPara:SetDesc(string.format(
-                        "Points: %s (%s/s) | Level: %s | Prestige: %d | Reboot: %d\nRP: %s (%s/s) | Sacrifices: %s | Asc: %s | AP: %s\nUP: %s | URP: %s | Atoms: %s | Matter: %s | DM: %s | RT: %s\nPumpkins: %s | Zombies: %s | Ghosts: %s | HLoop: %s",
+                        "Points: %s (%s/s) | Level: %s | Prestige: %d | Reboot: %d\nRP: %s (%s/s) | Sacrifices: %s | Asc: %s | AP: %s\nUP: %s | URP: %s | Atoms: %s | Matter: %s | DM: %s | RT: %s\nPumpkins: %s | Zombies: %s | Ghosts: %s | HLoop: %s\n1M Event: Visits %s | Likes %s | Updates %d/10 | CCU %s | NewGames %d\nStuds: %s | StudLv: %d | Studify: %d | SandStuds: %s (%s/s) | Cactus: %s",
                         SafeUtils.formatNumber(c.Points), SafeUtils.formatNumber(State.Rates.Points),
                         SafeUtils.formatNumber(c.Level), c.Prestige, c.Reboot,
                         SafeUtils.formatNumber(c.RebirthPoints), SafeUtils.formatNumber(State.Rates.RebirthPoints),
                         SafeUtils.formatNumber(c.Sacrifices), SafeUtils.formatNumber(c.Ascensions), SafeUtils.formatNumber(c.AscensionPoints),
                         SafeUtils.formatNumber(c.UselessPoints), SafeUtils.formatNumber(c.UselessRebirthPoints),
                         SafeUtils.formatNumber(c.Atoms), SafeUtils.formatNumber(c.Matter), SafeUtils.formatNumber(c.DarkMatter), SafeUtils.formatNumber(c.RebootTokens),
-                        SafeUtils.formatNumber(c.Pumpkins), SafeUtils.formatNumber(c.Zombies), SafeUtils.formatNumber(c.Ghosts), SafeUtils.formatNumber(c.HalloweenLoop)
+                        SafeUtils.formatNumber(c.Pumpkins), SafeUtils.formatNumber(c.Zombies), SafeUtils.formatNumber(c.Ghosts), SafeUtils.formatNumber(c.HalloweenLoop),
+                        SafeUtils.formatNumber(c.Visits), SafeUtils.formatNumber(c.Likes), c.Updates, c.Ccu < 1000 and string.format("%.2f", c.Ccu) or SafeUtils.formatNumber(c.Ccu), c.NewGames,
+                        SafeUtils.formatNumber(c.Studs), c.StudLevel, c.Studify, SafeUtils.formatNumber(c.SandStuds), SafeUtils.formatNumber(State.Rates.SandStuds), SafeUtils.formatNumber(c.Cactus)
+                    ))
+                end
+
+                if millionStatusPara and type(millionStatusPara.SetDesc) == "function" then
+                    local ms = EventsController:GetMillionStatus(snap)
+                    local nextUpdTxt = ms.nextUpdateCost and SafeUtils.formatNumber(ms.nextUpdateCost) or "MAXED"
+                    local ccuTxt = ms.ccu < 1000 and string.format("%.2f", ms.ccu) or SafeUtils.formatNumber(ms.ccu)
+                    local gainTxt = ms.pendingCcuGain < 1000 and string.format("%.2f", ms.pendingCcuGain) or SafeUtils.formatNumber(ms.pendingCcuGain)
+                    millionStatusPara:SetDesc(string.format(
+                        "Visits: %s (%s/s) | Likes: %s (%s/s)\nUpdates: %d/%d (Next: %s) | CCU: %s (+%s pending) | CCU-Ifies: %d | NewGames: %d\nButtons: %d/%d (Visits %d/%d | Likes %d/%d | CCU %d/%d) | Last: %s",
+                        SafeUtils.formatNumber(ms.visits), SafeUtils.formatNumber(ms.visitsPerSec),
+                        SafeUtils.formatNumber(ms.likes), SafeUtils.formatNumber(ms.likesPerSec),
+                        ms.updates, ms.maxUpdates, nextUpdTxt, ccuTxt, gainTxt, ms.ccuifies, ms.newGames,
+                        ms.owned, ms.total,
+                        ms.subtrees.Visits.owned, ms.subtrees.Visits.total,
+                        ms.subtrees.Likes.owned, ms.subtrees.Likes.total,
+                        ms.subtrees.Ccu.owned, ms.subtrees.Ccu.total,
+                        State.LastEventAction
+                    ))
+                end
+
+                if halloweenStatusPara and type(halloweenStatusPara.SetDesc) == "function" then
+                    local hs = EventsController:GetHalloweenStatus(snap)
+                    halloweenStatusPara:SetDesc(string.format(
+                        "Pumpkins: %s (%s/s) | Zombies: %s | Ghosts: %s | HLoop: %d\nButtons: %d/%d (Pumpkins %d/%d | Zombies %d/%d | Ghosts %d/%d)",
+                        SafeUtils.formatNumber(hs.pumpkins), SafeUtils.formatNumber(hs.pumpkinsPerSec),
+                        SafeUtils.formatNumber(hs.zombies), SafeUtils.formatNumber(hs.ghosts), hs.halloweenLoop,
+                        hs.owned, hs.total,
+                        hs.subtrees.Pumpkins.owned, hs.subtrees.Pumpkins.total,
+                        hs.subtrees.Zombies.owned, hs.subtrees.Zombies.total,
+                        hs.subtrees.Ghosts.owned, hs.subtrees.Ghosts.total
+                    ))
+                end
+
+                if studsStatusPara and type(studsStatusPara.SetDesc) == "function" then
+                    local st = StudsController:GetStatus()
+                    local studifyCostTxt = st.nextStudifyCost and SafeUtils.formatNumber(st.nextStudifyCost) or "MAXED"
+                    studsStatusPara:SetDesc(string.format(
+                        "%s | Studs: %s (+%s/click @ %gs) | Level: %d (%s/%s XP)\nBoard: Gain %d/%d (%s) | Mult %d/%d (%s) | CD %d/%d (%s)\nStudify: %d/%d (Next: %s) | Sand: %s (%s/s) | Cactus: %s (+%s)\nSnowstorm: %d | Singularity: %d | Desert: %d/15 | Cactus: %d/8\nSession Clicks: %d | Board Upgrades: %d | Last: %s",
+                        st.unlocked and "UNLOCKED" or string.format("LOCKED (Reboot %d/%d)", st.reboot, st.requiredReboot),
+                        SafeUtils.formatNumber(st.studs), SafeUtils.formatNumber(st.studsPerClick), st.cooldown,
+                        st.studLevel, SafeUtils.formatNumber(st.studXP), SafeUtils.formatNumber(st.xpGoal),
+                        st.gainLv, st.gainMax, st.gainCost and SafeUtils.formatNumber(st.gainCost) or "MAX",
+                        st.multLv, st.multMax, st.multCost and SafeUtils.formatNumber(st.multCost) or "MAX",
+                        st.cdLv, st.cdMax, st.cdCost and SafeUtils.formatNumber(st.cdCost) or "MAX",
+                        st.studify, st.maxStudify, studifyCostTxt,
+                        SafeUtils.formatNumber(st.sandStuds), SafeUtils.formatNumber(st.sandPerSec),
+                        SafeUtils.formatNumber(st.cactus), SafeUtils.formatNumber(st.cactusGain),
+                        st.snowstorm, st.singularity, st.desertOwned, st.cactusOwned,
+                        State.SessionStudClicks, State.SessionStudUpgrades, State.LastStudAction
                     ))
                 end
 
@@ -2434,11 +4409,22 @@ local function buildUI()
                 if resetStatusPara and type(resetStatusPara.SetDesc) == "function" then
                     local rem = ResetLayerController:GetCountdownRemaining(now)
                     local sinceBuy = math.max(0, now - State.LastUpgradeBoughtAt)
+                    local activeCds = {}
+                    for _, def in ipairs(RESET_LAYER_DEFS) do
+                        if Config.ResetLayers[def.id] then
+                            local lRem = ResetLayerController:GetLayerCooldownRemaining(def.id, now)
+                            if lRem > 0 then
+                                table.insert(activeCds, string.format("%s: %.1fs", def.id, lRem))
+                            end
+                        end
+                    end
+                    local cdLine = #activeCds > 0 and ("\nLayer Cooldowns: " .. table.concat(activeCds, " | ")) or ""
                     resetStatusPara:SetDesc(string.format(
-                        "Countdown Remaining: %s | Since Last Buy: %s | Last Reset: %s",
+                        "Countdown Remaining: %s | Since Last Buy: %s | Last Reset: %s%s",
                         SafeUtils.formatDuration(rem),
                         SafeUtils.formatDuration(sinceBuy),
-                        State.LastResetLayer
+                        State.LastResetLayer,
+                        cdLine
                     ))
                 end
 
@@ -2474,6 +4460,8 @@ local API = {
     PurchasePolicy = PurchasePolicy,
     UpgradeAutobuyer = UpgradeAutobuyer,
     ResetLayerController = ResetLayerController,
+    StudsController = StudsController,
+    EventsController = EventsController,
     MiscController = MiscController,
     ConfigManager = ConfigManager,
 }
@@ -2485,6 +4473,18 @@ function API.destroy()
     State.Running = false
     State.RunSerial += 1
     Config.AutoBuyEnabled = false
+    Config.AutoStudClick = false
+    Config.AutoStudUpgrades = false
+    Config.AutoBuyStudTrees = false
+    Config.AutoStudify = false
+    Config.AutoCactusReset = false
+    Config.AutoSnowstorm = false
+    Config.AutoSingularity = false
+    Config.AutoBuyMillionTree = false
+    Config.AutoMillionUpdate = false
+    Config.AutoCcuify = false
+    Config.AutoNewGame = false
+    Config.AutoBuyHalloweenTree = false
 
     for _, conn in ipairs(State.Connections) do
         pcall(function()
