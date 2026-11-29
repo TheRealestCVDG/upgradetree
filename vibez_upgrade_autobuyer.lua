@@ -36,6 +36,10 @@ local Lighting = game:GetService("Lighting")
 local HttpService = game:GetService("HttpService")
 local UserInputService = game:GetService("UserInputService")
 local CoreGui = game:GetService("CoreGui")
+local GuiService = game:GetService("GuiService")
+local TeleportService = game:GetService("TeleportService")
+local SoundService = game:GetService("SoundService")
+local VirtualUser = game:GetService("VirtualUser")
 
 local LocalPlayer = Players.LocalPlayer
 
@@ -66,6 +70,56 @@ function SafeUtils.safeFireServer(remote, ...)
     end
     local ok, err = pcall(remote.FireServer, remote, ...)
     return ok, err
+end
+
+function SafeUtils.safeInvokeServer(remoteFn, timeoutSec, ...)
+    if not remoteFn or typeof(remoteFn) ~= "Instance" or not remoteFn:IsA("RemoteFunction") then
+        return false, "invalid RemoteFunction"
+    end
+    local args = table.pack(...)
+    local done = false
+    local callOk = false
+    local callRes = nil
+    task.spawn(function()
+        callOk, callRes = pcall(remoteFn.InvokeServer, remoteFn, table.unpack(args, 1, args.n))
+        done = true
+    end)
+    local deadline = os.clock() + math.max(0.5, tonumber(timeoutSec) or 5)
+    while not done and os.clock() < deadline do
+        task.wait(0.05)
+    end
+    if not done then
+        return false, "timeout"
+    end
+    return callOk, callRes
+end
+
+function SafeUtils.httpPostJson(url, payloadTable)
+    local req = (type(syn) == "table" and syn.request)
+        or http_request
+        or request
+        or (type(http) == "table" and http.request)
+    if type(req) ~= "function" then
+        return false, "HTTP request API unavailable"
+    end
+    local okEnc, jsonBody = SafeUtils.jsonEncode(payloadTable)
+    if not okEnc then
+        return false, "JSON encode failed"
+    end
+    local okReq, resp = pcall(req, {
+        Url = url,
+        Method = "POST",
+        Headers = { ["Content-Type"] = "application/json" },
+        Body = jsonBody,
+    })
+    if not okReq then
+        return false, tostring(resp)
+    end
+    local status = type(resp) == "table" and (tonumber(resp.StatusCode) or tonumber(resp.Status) or 0) or 0
+    if status >= 200 and status < 300 then
+        return true, status
+    end
+    return false, "HTTP " .. tostring(status)
 end
 
 function SafeUtils.jsonEncode(tbl)
@@ -193,6 +247,56 @@ function SafeUtils.formatNumber(n)
     return (string.format("%.1f%s", scaled, SUFFIXES[tier + 1]):gsub("%.0", ""))
 end
 
+local SUFFIX_POWERS = {
+    [""] = 0,
+    k = 3, K = 3,
+    M = 6, m = 6,
+    B = 9, b = 9,
+    T = 12, t = 12,
+    Qd = 15, Qn = 18, Sx = 21, Sp = 24,
+    Oc = 27, O = 27, N = 30, De = 33,
+    UDe = 36, DDe = 39, TDe = 42, QdDe = 45, QnDe = 48, SxDe = 51, SpDe = 54, OcDe = 57, NoDe = 60,
+    Vt = 63, UVt = 66, DVt = 69, TVt = 72, QdVt = 75, QnVt = 78, SxVt = 81, SpVt = 84, OcVt = 87, NoVt = 90,
+    Tg = 93, UTg = 96, DTg = 99, TTg = 102, QdTg = 105, QnTg = 108, SxTg = 111, SpTg = 114, OcTg = 117, NoTg = 120,
+}
+
+function SafeUtils.parseFormattedNumber(text)
+    if type(text) ~= "string" then
+        return nil
+    end
+    local cleaned = text:gsub(",", "")
+    local sciBase, sciExp = string.match(cleaned, "([%d%.]+)[eE]%+?(%d+)")
+    if sciBase and sciExp then
+        local b = tonumber(sciBase)
+        local e = tonumber(sciExp)
+        if b and e then
+            return b * (10 ^ e)
+        end
+    end
+    local numStr, suffix = string.match(cleaned, "([%d%.]+)%s*(%a*)")
+    if not numStr then
+        return nil
+    end
+    local val = tonumber(numStr)
+    if not val then
+        return nil
+    end
+    suffix = suffix or ""
+    local pow = SUFFIX_POWERS[suffix]
+    if pow == nil and suffix ~= "" then
+        local first = string.sub(suffix, 1, 1)
+        local lower = string.lower(suffix)
+        if lower == "k" or lower == "m" or lower == "b" or lower == "t" then
+            pow = SUFFIX_POWERS[lower]
+        elseif SUFFIX_POWERS[first] ~= nil then
+            pow = SUFFIX_POWERS[first]
+        else
+            pow = 0
+        end
+    end
+    return val * (10 ^ (pow or 0))
+end
+
 function SafeUtils.formatDuration(seconds)
     local s = math.max(0, math.floor(tonumber(seconds) or 0))
     local m = math.floor(s / 60)
@@ -201,6 +305,35 @@ function SafeUtils.formatDuration(seconds)
         return string.format("%dm %02ds", m, rem)
     end
     return string.format("%ds", rem)
+end
+
+function SafeUtils.formatETA(current, target, ratePerSec)
+    if type(current) ~= "number" or type(target) ~= "number" then
+        return "N/A"
+    end
+    if current >= target then
+        return "READY"
+    end
+    if type(ratePerSec) ~= "number" or ratePerSec <= 0 then
+        return "∞ (0/s)"
+    end
+    local sec = math.ceil((target - current) / ratePerSec)
+    if sec > 86400 * 99 then
+        return ">99d"
+    end
+    if sec < 60 then
+        return string.format("%ds", sec)
+    elseif sec < 3600 then
+        return string.format("%dm %02ds", math.floor(sec / 60), sec % 60)
+    elseif sec < 86400 then
+        local h = math.floor(sec / 3600)
+        local m = math.floor((sec % 3600) / 60)
+        return string.format("%dh %02dm", h, m)
+    else
+        local d = math.floor(sec / 86400)
+        local h = math.floor((sec % 86400) / 3600)
+        return string.format("%dd %dh", d, h)
+    end
 end
 
 function SafeUtils.getGuiContainer()
@@ -335,6 +468,19 @@ local DEFAULT_CONFIG = {
     },
     ResetRequireBuySinceReset = true,
     ResetWaitUntilNoUpgrades = true,
+    ResetSmartRoiEnabled = false,
+    ResetMinGainMultiplier = 1.0,
+    ResetWaitByBranch = {
+        Main = true,
+        Useless = true,
+        Halloween = true,
+    },
+    ResetMinPendingGain = {
+        Rebirth = 0,
+        Sacrifice = 0,
+        Ascension = 0,
+        UselessRebirth = 0,
+    },
     ResetLayers = {
         Rebirth = false,
         Prestige = false,
@@ -421,6 +567,32 @@ local DEFAULT_CONFIG = {
     BlackScreen = false,
     AutoCollectAtoms = false,
     AtomCollectInterval = 0.5,
+    AtomSyncCooldown = true,
+    AtomCleanVisuals = false,
+    AntiAfkEnabled = false,
+    AutoReconnect = false,
+    AutoQueueOnTeleport = false,
+    ReconnectScriptUrl = "",
+    BlockJumpscares = false,
+
+    -- Extras & Webhooks (ALL ACTIVE AUTOMATION OFF BY DEFAULT)
+    AutoRedeemCodes = false,
+    AutoEquipNametag = false,
+    PreferredNametag = "",
+    WebhookEnabled = false,
+    WebhookUrl = "",
+    WebhookMinIntervalSec = 15,
+    WebhookMilestones = {
+        Reboot = true,
+        Prestige = true,
+        Studify = true,
+        Singularity = true,
+        Snowstorm = true,
+        MillionUpdate = true,
+        Ccuify = true,
+        NewGame = true,
+        HalloweenLoop = true,
+    },
 }
 
 local Config = SafeUtils.deepCopy(DEFAULT_CONFIG)
@@ -490,6 +662,19 @@ local State = {
     BodyVelocity = nil,
     BodyGyro = nil,
     BlackScreenGui = nil,
+
+    SessionStartTime = os.clock(),
+    AtomsCollectedSession = 0,
+    ActiveAtomsFolder = nil,
+    LastAtomsFolderLookup = 0,
+    DisabledIdleConns = {},
+    OwnIdleConn = nil,
+    OriginalJumpscareVolume = nil,
+    Reconnecting = false,
+    TeleportQueued = false,
+    LastCodeStatus = "Idle",
+    WebhooksSent = 0,
+    LastWebhookStatus = "Idle",
 }
 GlobalEnv.__VIBEZ_RUN_SERIAL = State.RunSerial
 
@@ -1682,6 +1867,63 @@ function ResetLayerController:IsLayerBlocked(layerId, now)
     return false
 end
 
+local LAYER_GAIN_BUTTON = {
+    Rebirth = { folder = "RebirthButtons", button = "RebirthButton" },
+    Sacrifice = { folder = "SacrificeButtons", button = "SacrificeButton" },
+    Ascension = { folder = "AscensionButtons", button = "AscensionButton" },
+    UselessRebirth = { folder = "UselessRebirthButtons", button = "UselessRebirthButton" },
+}
+
+function ResetLayerController:GetPendingLayerGain(layerId)
+    local spec = LAYER_GAIN_BUTTON[layerId]
+    if not spec then
+        return nil
+    end
+    local folder = Workspace:FindFirstChild(spec.folder)
+    local model = folder and folder:FindFirstChild(spec.button)
+    if not model then
+        return nil
+    end
+    for _, d in ipairs(model:GetDescendants()) do
+        if d:IsA("TextLabel") and type(d.Text) == "string" then
+            local afterPlus = string.match(d.Text, "^%s*%+%s*(.+)$")
+            if afterPlus then
+                local val = SafeUtils.parseFormattedNumber(afterPlus)
+                if val ~= nil then
+                    return val
+                end
+            end
+        end
+    end
+    return nil
+end
+
+function ResetLayerController:PassesRoiGate(layerId, snapshot)
+    if not Config.ResetSmartRoiEnabled then
+        return true
+    end
+    local gain = self:GetPendingLayerGain(layerId)
+    if gain == nil then
+        return true
+    end
+    if gain <= 0 then
+        return false
+    end
+    local minFlat = tonumber(type(Config.ResetMinPendingGain) == "table" and Config.ResetMinPendingGain[layerId] or 0) or 0
+    if minFlat > 0 and gain < minFlat then
+        return false
+    end
+    local mult = math.max(0, tonumber(Config.ResetMinGainMultiplier) or 0)
+    if mult > 0 and snapshot and snapshot.currencies then
+        local statName = LAYER_REWARD_STAT[layerId]
+        local curr = (statName and tonumber(snapshot.currencies[statName])) or 0
+        if curr > 0 and gain < (curr * mult) then
+            return false
+        end
+    end
+    return true
+end
+
 function ResetLayerController:FireLayer(layerId, snapshot)
     local now = os.clock()
     local statName = LAYER_REWARD_STAT[layerId]
@@ -1822,11 +2064,12 @@ function ResetLayerController:Step()
         if branchEnabled then
             local branchReady = true
             local bypassTimer = (branch == "Halloween" and Config.HalloweenBypassGlobalTimer == true)
+            local waitBranch = (type(Config.ResetWaitByBranch) ~= "table") or (Config.ResetWaitByBranch[branch] ~= false)
             if not bypassTimer and self:GetCountdownRemaining(now, branch) > 0 then
                 branchReady = false
             elseif not bypassTimer and Config.ResetRequireBuySinceReset and (State.LastUpgradeBoughtAtByBranch[branch] or 0) <= (State.LastResetAtByBranch[branch] or 0) then
                 branchReady = false
-            elseif Config.ResetWaitUntilNoUpgrades and (eligibleByBranch[branch] or 0) > 0 then
+            elseif Config.ResetWaitUntilNoUpgrades and waitBranch and (eligibleByBranch[branch] or 0) > 0 then
                 branchReady = false
             end
 
@@ -1838,6 +2081,7 @@ function ResetLayerController:Step()
                         if (now - lastFire) >= layerCd
                             and not self:IsLayerBlocked(layerId, now)
                             and self:CanTriggerLayer(layerId, snapshot)
+                            and self:PassesRoiGate(layerId, snapshot)
                         then
                             self:FireLayer(layerId, snapshot)
                             break
@@ -2642,6 +2886,386 @@ function EventsController:Step()
 end
 
 --// =========================================================================
+--// 7D. EXTRAS CONTROLLER (CODES, NAMETAGS, LIVE ETAS, DISCORD WEBHOOKS)
+--// =========================================================================
+
+local KNOWN_SEED_CODES = {
+    "1kLikes",
+    "2kLikes!!!",
+}
+
+local ExtrasController = {
+    RedeemingBusy = false,
+    BaselineStats = nil,
+    LastWebhookAt = 0,
+    PendingMilestones = {},
+    LastNametagCheckAt = 0,
+}
+
+function ExtrasController:GetRedeemedCodes()
+    local map = {}
+    local list = {}
+    local folder = LocalPlayer and LocalPlayer:FindFirstChild("RedeemedCodes")
+    if folder then
+        for _, child in ipairs(folder:GetChildren()) do
+            map[child.Name] = true
+            table.insert(list, child.Name)
+        end
+        table.sort(list)
+    end
+    return map, list
+end
+
+function ExtrasController:DiscoverCandidateCodes()
+    local seen = {}
+    local out = {}
+    local function addCode(code)
+        if type(code) ~= "string" then
+            return
+        end
+        local trimmed = (code:gsub("^%s+", ""):gsub("%s+$", ""))
+        if trimmed ~= "" and not seen[trimmed] then
+            seen[trimmed] = true
+            table.insert(out, trimmed)
+        end
+    end
+
+    for _, code in ipairs(KNOWN_SEED_CODES) do
+        addCode(code)
+    end
+
+    local pg = LocalPlayer and LocalPlayer:FindFirstChild("PlayerGui")
+    local mainGui = pg and pg:FindFirstChild("Main")
+    if mainGui then
+        for _, containerName in ipairs({ "UpdateLogFrame", "NextUpdate", "Codes" }) do
+            local container = mainGui:FindFirstChild(containerName)
+            if container then
+                for _, d in ipairs(container:GetDescendants()) do
+                    if d:IsA("TextLabel") and type(d.Text) == "string" and d.Text ~= "" then
+                        for match in string.gmatch(d.Text, "[Cc]ode[:%s]+[\"']?([%w_!]+)[\"']?") do
+                            addCode(match)
+                        end
+                        for match in string.gmatch(d.Text, "(%d+[kKmMbB]Likes!*)") do
+                            addCode(match)
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    return out
+end
+
+function ExtrasController:RedeemCode(codeStr)
+    local clean = type(codeStr) == "string" and (codeStr:gsub("^%s+", ""):gsub("%s+$", "")) or ""
+    if clean == "" then
+        State.LastCodeStatus = "Empty code"
+        return false, "Empty code"
+    end
+    local events = ReplicatedStorage:FindFirstChild("Events")
+    local rem = events and events:FindFirstChild("RedeemCode")
+    if not rem or not rem:IsA("RemoteFunction") then
+        State.LastCodeStatus = "RedeemCode remote missing"
+        return false, "RedeemCode remote missing"
+    end
+    local ok, res = SafeUtils.safeInvokeServer(rem, 5, clean)
+    local statusText = ok and tostring(res) or ("Error: " .. tostring(res))
+    State.LastCodeStatus = clean .. " -> " .. statusText
+    if ok and res == "Claimed" then
+        logActivity("Redeemed code: " .. clean)
+    end
+    return ok, statusText
+end
+
+function ExtrasController:RedeemAllCodes()
+    if self.RedeemingBusy then
+        return false, "Already redeeming codes"
+    end
+    self.RedeemingBusy = true
+    local claimed, already, invalid = 0, 0, 0
+    local redeemedMap = self:GetRedeemedCodes()
+    local candidates = self:DiscoverCandidateCodes()
+    for _, code in ipairs(candidates) do
+        if not State.Running then
+            break
+        end
+        if not redeemedMap[code] then
+            local ok, res = self:RedeemCode(code)
+            if ok and res == "Claimed" then
+                claimed += 1
+            elseif ok and res == "AlreadyClaimed" then
+                already += 1
+            else
+                invalid += 1
+            end
+            task.wait(0.35)
+        end
+    end
+    self.RedeemingBusy = false
+    local summary = string.format("Claimed %d, Already %d, Invalid %d", claimed, already, invalid)
+    State.LastCodeStatus = summary
+    logActivity("Code Redeemer: " .. summary)
+    return true, summary
+end
+
+function ExtrasController:GetOwnedNametags()
+    local seen = {}
+    local tags = {}
+    local function addTag(name)
+        if type(name) == "string" and name ~= "" and name ~= "None" and not seen[name] then
+            seen[name] = true
+            table.insert(tags, name)
+        end
+    end
+
+    if LocalPlayer then
+        local attr = tostring(LocalPlayer:GetAttribute("OwnedNametags") or "")
+        for _, part in ipairs(string.split(attr, ",")) do
+            local trimmed = (part:gsub("^%s+", ""):gsub("%s+$", ""))
+            addTag(trimmed)
+        end
+        local folder = LocalPlayer:FindFirstChild("UnlockedNametags")
+        if folder then
+            for _, child in ipairs(folder:GetChildren()) do
+                addTag(child.Name)
+            end
+        end
+    end
+
+    table.sort(tags)
+    table.insert(tags, 1, "None")
+    return tags
+end
+
+function ExtrasController:GetEquippedNametag()
+    if LocalPlayer then
+        local attr = LocalPlayer:GetAttribute("EquippedNametag")
+        if type(attr) == "string" and attr ~= "" then
+            return attr
+        end
+        local hs = LocalPlayer:FindFirstChild("HiddenStats")
+        local valObj = hs and hs:FindFirstChild("EquippedNametag")
+        if valObj and type(valObj.Value) == "string" and valObj.Value ~= "" then
+            return valObj.Value
+        end
+    end
+    return "None"
+end
+
+function ExtrasController:EquipNametag(tagName)
+    local events = ReplicatedStorage:FindFirstChild("Events")
+    local rem = events and events:FindFirstChild("EquipNametag")
+    if not rem or not rem:IsA("RemoteEvent") then
+        return false, "EquipNametag remote missing"
+    end
+    local target = (type(tagName) == "string" and tagName ~= "" and tagName ~= "None") and tagName or ""
+    local ok, err = SafeUtils.safeFireServer(rem, target)
+    if ok then
+        logActivity(target == "" and "Unequipped nametag" or ("Equipped nametag: " .. target))
+        return true, target == "" and "None" or target
+    end
+    return false, tostring(err)
+end
+
+function ExtrasController:GetEffectiveRate(currency)
+    if currency == "Studs" then
+        if StudsController:IsUnlocked() then
+            local st = StudsController:GetStatus()
+            local interval = math.max(0.05, st.cooldown + (Config.AutoStudClick and (tonumber(Config.StudClickExtraDelay) or 0.02) or 0))
+            return st.studsPerClick / interval
+        end
+        return 0
+    end
+    return tonumber(State.Rates[currency]) or 0
+end
+
+function ExtrasController:BuildEtaSummary(snapshot)
+    if not snapshot then
+        return "Loading..."
+    end
+    local c = snapshot.currencies
+    local lines = {}
+
+    local bestByBranch = {}
+    for _, node in ipairs(snapshot.nodes) do
+        local bal = c[node.currency] or 0
+        if not node.owned and node.unlocked and Config.EnabledTrees[node.treeId] and node.price > bal then
+            local branch = TREE_BRANCH[node.treeId] or "Other"
+            local curBest = bestByBranch[branch]
+            if not curBest or node.price < curBest.price then
+                bestByBranch[branch] = node
+            end
+        end
+    end
+
+    for _, branch in ipairs({ "Main", "Halloween", "Million", "Studs" }) do
+        local n = bestByBranch[branch]
+        if n then
+            local bal = c[n.currency] or 0
+            local rate = self:GetEffectiveRate(n.currency)
+            local eta = SafeUtils.formatETA(bal, n.price, rate)
+            local rateLabel = (n.currency == "Studs" and not Config.AutoStudClick) and " (click)" or ""
+            table.insert(lines, string.format("[%s] %s (%s): %s / %s %s -> %s%s",
+                branch, n.title, n.treeId, SafeUtils.formatNumber(bal), SafeUtils.formatNumber(n.price), n.currency, eta, rateLabel))
+        end
+    end
+
+    if c.Prestige < 5 then
+        local rb = Workspace:FindFirstChild("RebirthButtons")
+        local pb1 = rb and rb:FindFirstChild("PrestigeButton1")
+        local bs = pb1 and pb1:FindFirstChild("ButtonStuff")
+        local priceObj = bs and bs:FindFirstChild("Price")
+        local pPrice = priceObj and tonumber(priceObj.Value)
+        if pPrice and pPrice > 0 then
+            table.insert(lines, string.format("Prestige %d: %s / %s RP -> %s",
+                c.Prestige + 1, SafeUtils.formatNumber(c.RebirthPoints), SafeUtils.formatNumber(pPrice),
+                SafeUtils.formatETA(c.RebirthPoints, pPrice, State.Rates.RebirthPoints)))
+        end
+    end
+
+    if c.Prestige >= 5 and c.Sacrifices < 2500000 then
+        table.insert(lines, string.format("Ascension Gate: %s / 2.5M Sacrifices -> %s",
+            SafeUtils.formatNumber(c.Sacrifices), SafeUtils.formatETA(c.Sacrifices, 2500000, State.Rates.Sacrifices)))
+    end
+
+    if c.Pumpkins < 1000000000 then
+        table.insert(lines, string.format("Zombify: %s / 1B Pumpkins -> %s",
+            SafeUtils.formatNumber(c.Pumpkins), SafeUtils.formatETA(c.Pumpkins, 1000000000, State.Rates.Pumpkins)))
+    end
+
+    local ms = EventsController:GetMillionStatus(snapshot)
+    if ms.nextUpdateCost then
+        table.insert(lines, string.format("1M Update %d/10: %s / %s Visits -> %s",
+            ms.updates + 1, SafeUtils.formatNumber(c.Visits), SafeUtils.formatNumber(ms.nextUpdateCost),
+            SafeUtils.formatETA(c.Visits, ms.nextUpdateCost, State.Rates.Visits or 0)))
+    end
+    if ms.updates >= 10 or ms.ccuifies >= 1 then
+        table.insert(lines, string.format("CCU-Ify: %s / 1Qd Visits -> %s",
+            SafeUtils.formatNumber(c.Visits), SafeUtils.formatETA(c.Visits, CCUIFY_MIN_VISITS, State.Rates.Visits)))
+    end
+
+    if StudsController:IsUnlocked() then
+        local st = StudsController:GetStatus()
+        if st.nextStudifyCost then
+            local rateLabel = Config.AutoStudClick and "" or " (click)"
+            table.insert(lines, string.format("Studify %d/%d: %s / %s Studs -> %s%s",
+                st.studify + 1, st.maxStudify, SafeUtils.formatNumber(st.studs), SafeUtils.formatNumber(st.nextStudifyCost),
+                SafeUtils.formatETA(st.studs, st.nextStudifyCost, self:GetEffectiveRate("Studs")), rateLabel))
+        end
+    end
+
+    if #lines == 0 then
+        return "All tracked upgrades/milestones ready or maxed."
+    end
+    return table.concat(lines, "\n")
+end
+
+function ExtrasController:IsValidWebhookUrl(url)
+    if type(url) ~= "string" then
+        return false
+    end
+    return url:match("^https://discord%.com/api/webhooks/%d+/[%w_%-]+") ~= nil
+        or url:match("^https://discordapp%.com/api/webhooks/%d+/[%w_%-]+") ~= nil
+end
+
+function ExtrasController:SendWebhook(title, description, colorInt)
+    if not self:IsValidWebhookUrl(Config.WebhookUrl) then
+        State.LastWebhookStatus = "Invalid Discord webhook URL"
+        return false, "Invalid Discord webhook URL"
+    end
+    local c = GameState:GetCurrencies()
+    local uptime = SafeUtils.formatDuration(os.clock() - State.SessionStartTime)
+    local payload = {
+        username = "Vibez Upgrade Tree",
+        embeds = {
+            {
+                title = tostring(title or "Milestone Update"),
+                description = tostring(description or ""),
+                color = tonumber(colorInt) or 0x57F287,
+                fields = {
+                    { name = "Session Uptime", value = uptime, inline = true },
+                    { name = "Reboot / Prestige", value = string.format("%d / %d", c.Reboot, c.Prestige), inline = true },
+                    { name = "Studify / Updates", value = string.format("%d / %d", c.Studify, c.Updates), inline = true },
+                },
+            },
+        },
+    }
+    local ok, res = SafeUtils.httpPostJson(Config.WebhookUrl, payload)
+    if ok then
+        State.WebhooksSent += 1
+        State.LastWebhookStatus = "Sent (" .. tostring(res) .. ")"
+    else
+        State.LastWebhookStatus = "Failed: " .. tostring(res)
+    end
+    return ok, res
+end
+
+function ExtrasController:Step(snapshot)
+    if not State.Running or not snapshot then
+        return
+    end
+    local c = snapshot.currencies
+    local currentStats = {
+        Prestige = c.Prestige,
+        Reboot = c.Reboot,
+        Studify = c.Studify,
+        Singularity = c.Singularity,
+        Snowstorm = c.Snowstorm,
+        MillionUpdate = c.Updates,
+        Ccuify = c.Ccuifies,
+        NewGame = c.NewGames,
+        HalloweenLoop = c.HalloweenLoop,
+    }
+
+    if not self.BaselineStats then
+        self.BaselineStats = currentStats
+    else
+        for key, curr in pairs(currentStats) do
+            local prev = self.BaselineStats[key] or 0
+            if curr > prev then
+                self.BaselineStats[key] = curr
+                if Config.WebhookEnabled and type(Config.WebhookMilestones) == "table" and Config.WebhookMilestones[key] then
+                    table.insert(self.PendingMilestones, string.format("• **%s**: %d -> %d", key, prev, curr))
+                end
+            elseif curr < prev then
+                self.BaselineStats[key] = curr
+            end
+        end
+
+        local now = os.clock()
+        local minCd = math.max(5, tonumber(Config.WebhookMinIntervalSec) or 15)
+        if #self.PendingMilestones > 0 and (now - self.LastWebhookAt) >= minCd then
+            if Config.WebhookEnabled and self:IsValidWebhookUrl(Config.WebhookUrl) then
+                local body = table.concat(self.PendingMilestones, "\n")
+                self.PendingMilestones = {}
+                self.LastWebhookAt = now
+                task.spawn(function()
+                    self:SendWebhook("Milestone Reached!", body, 0x57F287)
+                end)
+            else
+                self.PendingMilestones = {}
+            end
+        end
+    end
+
+    if Config.AutoEquipNametag and type(Config.PreferredNametag) == "string" and Config.PreferredNametag ~= "" then
+        local now = os.clock()
+        if (now - self.LastNametagCheckAt) >= 5 then
+            self.LastNametagCheckAt = now
+            if self:GetEquippedNametag() ~= Config.PreferredNametag then
+                for _, tag in ipairs(self:GetOwnedNametags()) do
+                    if tag == Config.PreferredNametag then
+                        self:EquipNametag(tag)
+                        break
+                    end
+                end
+            end
+        end
+    end
+end
+
+--// =========================================================================
 --// 8. MISC CONTROLLER (MOVEMENT, VISUALS, OPTIMIZER, BLACK SCREEN)
 --// =========================================================================
 
@@ -2810,6 +3434,159 @@ function MiscController:TeleportToZone(zoneName)
     return false
 end
 
+function MiscController:IsAtomCollectorUnlocked()
+    local hs = LocalPlayer and LocalPlayer:FindFirstChild("HiddenStats")
+    local rebootVal = hs and hs:FindFirstChild("Reboot")
+    local reboot = rebootVal and tonumber(rebootVal.Value) or 0
+    local ownedAsc = LocalPlayer and LocalPlayer:FindFirstChild("OwnedAscensionButtons")
+    return (reboot >= 1) or (ownedAsc ~= nil and ownedAsc:FindFirstChild("Button11a") ~= nil)
+end
+
+function MiscController:GetEffectiveAtomCooldown()
+    local cd = 1.5
+    local ownedBH = LocalPlayer and LocalPlayer:FindFirstChild("OwnedBlackholeButtons")
+    if ownedBH then
+        local reductions = {
+            Button2at = 0.2,
+            Button6at = 0.2,
+            Button8at = 0.1,
+            Button11at = 0.1,
+            Button12at = 0.15,
+            Button5rt = 0.25,
+        }
+        for btnName, delta in pairs(reductions) do
+            if ownedBH:FindFirstChild(btnName) then
+                cd -= delta
+            end
+        end
+    end
+    return math.max(0.1, tonumber(string.format("%.2f", cd)) or 0.1)
+end
+
+function MiscController:CleanVisualAtoms()
+    if not State.ActiveAtomsFolder or not State.ActiveAtomsFolder.Parent then
+        local now = os.clock()
+        if (now - State.LastAtomsFolderLookup) >= 5 then
+            State.LastAtomsFolderLookup = now
+            local cz = Workspace:FindFirstChild("CollectionZoneBH", true)
+            State.ActiveAtomsFolder = cz and cz:FindFirstChild("ActiveAtoms") or nil
+        end
+    end
+    if State.ActiveAtomsFolder and State.ActiveAtomsFolder.Parent then
+        pcall(State.ActiveAtomsFolder.ClearAllChildren, State.ActiveAtomsFolder)
+    end
+end
+
+function MiscController:SetAntiAfk(enabled)
+    Config.AntiAfkEnabled = enabled == true
+    if type(getconnections) == "function" and LocalPlayer then
+        if Config.AntiAfkEnabled then
+            local okConns, conns = pcall(getconnections, LocalPlayer.Idled)
+            if okConns and type(conns) == "table" then
+                for _, conn in ipairs(conns) do
+                    if conn ~= State.OwnIdleConn and type(conn.Disable) == "function" then
+                        local ok = pcall(conn.Disable, conn)
+                        if ok then
+                            table.insert(State.DisabledIdleConns, conn)
+                        end
+                    end
+                end
+            end
+        else
+            for _, conn in ipairs(State.DisabledIdleConns) do
+                if type(conn.Enable) == "function" then
+                    pcall(conn.Enable, conn)
+                end
+            end
+            State.DisabledIdleConns = {}
+        end
+    end
+end
+
+function MiscController:SetBlockJumpscares(enabled)
+    Config.BlockJumpscares = enabled == true
+    local sfx = ReplicatedStorage:FindFirstChild("JumpscareSFX")
+    if sfx and sfx:IsA("Sound") then
+        if State.OriginalJumpscareVolume == nil then
+            State.OriginalJumpscareVolume = sfx.Volume
+        end
+        pcall(function()
+            sfx.Volume = Config.BlockJumpscares and 0 or (State.OriginalJumpscareVolume or 0.5)
+        end)
+    end
+    if Config.BlockJumpscares then
+        local pg = LocalPlayer and LocalPlayer:FindFirstChild("PlayerGui")
+        local popup = pg and pg:FindFirstChild("ImagePopupGui")
+        local img = popup and popup:FindFirstChild("ImageLabel")
+        if img and img:IsA("GuiObject") then
+            pcall(function()
+                img.Visible = false
+            end)
+        end
+    end
+end
+
+function MiscController:ApplySilentGameSettings()
+    local events = ReplicatedStorage:FindFirstChild("Events")
+    local rem = events and events:FindFirstChild("ToggleSetting")
+    if not rem or not rem:IsA("RemoteEvent") then
+        return false, "ToggleSetting remote missing"
+    end
+    for _, key in ipairs({ "HideOtherPlayers", "MuteMusic", "HideEffects", "MuteButtonSFX" }) do
+        SafeUtils.safeFireServer(rem, key, true)
+    end
+    logActivity("Applied silent AFK game settings")
+    return true
+end
+
+function MiscController:QueueReloadOnTeleport()
+    if State.TeleportQueued then
+        return true
+    end
+    local qfn = queue_on_teleport
+        or (type(syn) == "table" and syn.queue_on_teleport)
+        or (type(fluxus) == "table" and fluxus.queue_on_teleport)
+    if type(qfn) ~= "function" then
+        return false, "queue_on_teleport unavailable"
+    end
+    local payload
+    if type(Config.ReconnectScriptUrl) == "string" and Config.ReconnectScriptUrl:match("^https?://") then
+        payload = string.format("loadstring(game:HttpGet(%q))()", Config.ReconnectScriptUrl)
+    else
+        payload = 'if type(isfile)=="function" and type(readfile)=="function" and isfile("vibez_upgrade_autobuyer.lua") then loadstring(readfile("vibez_upgrade_autobuyer.lua"))() end'
+    end
+    local ok, err = pcall(qfn, payload)
+    if ok then
+        State.TeleportQueued = true
+        return true
+    end
+    return false, tostring(err)
+end
+
+function MiscController:TriggerReconnect(reason)
+    if not State.Running or not Config.AutoReconnect or State.Reconnecting then
+        return
+    end
+    State.Reconnecting = true
+    logActivity("Disconnect detected (" .. tostring(reason) .. ") - rejoining in 2.5s")
+    if Config.AutoQueueOnTeleport then
+        self:QueueReloadOnTeleport()
+    end
+    task.delay(2.5, function()
+        if not State.Running or not Config.AutoReconnect then
+            State.Reconnecting = false
+            return
+        end
+        local ok = pcall(TeleportService.TeleportToPlaceInstance, TeleportService, game.PlaceId, game.JobId, LocalPlayer)
+        if not ok then
+            pcall(TeleportService.Teleport, TeleportService, game.PlaceId, LocalPlayer)
+        end
+        task.delay(10, function()
+            State.Reconnecting = false
+        end)
+    end)
+end
+
 function MiscController:ClearFlight()
     if State.BodyVelocity then
         pcall(State.BodyVelocity.Destroy, State.BodyVelocity)
@@ -2823,6 +3600,8 @@ end
 
 function MiscController:RestoreAll()
     self:SetBlackScreen(false)
+    self:SetAntiAfk(false)
+    self:SetBlockJumpscares(false)
     self:ClearFlight()
     if type(setfpscap) == "function" then
         pcall(setfpscap, 0)
@@ -2962,20 +3741,104 @@ function MiscController:StartLoops()
         end
     end))
 
-    -- Optional Blackhole Atom Collector loop
+    -- Anti-AFK idle hook
+    if LocalPlayer then
+        State.OwnIdleConn = trackConn(LocalPlayer.Idled:Connect(function()
+            if not State.Running or not Config.AntiAfkEnabled then
+                return
+            end
+            pcall(function()
+                VirtualUser:CaptureController()
+                VirtualUser:ClickButton2(Vector2.zero)
+            end)
+            logActivity("Anti-AFK prevented idle kick")
+        end))
+
+        trackConn(LocalPlayer.OnTeleport:Connect(function(teleportState)
+            if teleportState == Enum.TeleportState.Started and Config.AutoQueueOnTeleport then
+                self:QueueReloadOnTeleport()
+            end
+        end))
+    end
+
+    -- Admin jumpscare blocker
+    trackConn(SoundService.ChildAdded:Connect(function(child)
+        if State.Running and Config.BlockJumpscares and child:IsA("Sound") and child.Name == "JumpscareSFX" then
+            pcall(function()
+                child.Volume = 0
+                child:Stop()
+            end)
+            local pg = LocalPlayer and LocalPlayer:FindFirstChild("PlayerGui")
+            local popup = pg and pg:FindFirstChild("ImagePopupGui")
+            local img = popup and popup:FindFirstChild("ImageLabel")
+            if img and img:IsA("GuiObject") then
+                pcall(function()
+                    img.Visible = false
+                end)
+            end
+        end
+    end))
+
+    local trigAdminImg = ReplicatedStorage:FindFirstChild("TriggerAdminImage")
+    if trigAdminImg and trigAdminImg:IsA("RemoteEvent") then
+        trackConn(trigAdminImg.OnClientEvent:Connect(function()
+            if not State.Running or not Config.BlockJumpscares then
+                return
+            end
+            task.defer(function()
+                local pg = LocalPlayer and LocalPlayer:FindFirstChild("PlayerGui")
+                local popup = pg and pg:FindFirstChild("ImagePopupGui")
+                local img = popup and popup:FindFirstChild("ImageLabel")
+                if img and img:IsA("GuiObject") then
+                    pcall(function()
+                        img.Visible = false
+                    end)
+                end
+            end)
+        end))
+    end
+
+    -- Disconnect / ErrorPrompt auto-reconnect
+    trackConn(GuiService.ErrorMessageChanged:Connect(function(msg)
+        if State.Running and Config.AutoReconnect and type(msg) == "string" and msg ~= "" then
+            self:TriggerReconnect(msg)
+        end
+    end))
+
     task.spawn(function()
         local mySerial = State.RunSerial
         while State.Running and State.RunSerial == mySerial do
-            local interval = math.clamp(tonumber(Config.AtomCollectInterval) or 0.5, 0, 2.0)
-            if Config.AutoCollectAtoms then
-                local ownedAsc = LocalPlayer and LocalPlayer:FindFirstChild("OwnedAscensionButtons")
-                if ownedAsc and ownedAsc:FindFirstChild("Button11a") then
-                    local events = ReplicatedStorage:FindFirstChild("Events")
-                    local collectAtom = events and events:FindFirstChild("CollectAtom")
-                    if collectAtom then
-                        SafeUtils.safeFireServer(collectAtom)
+            if Config.AutoReconnect then
+                local promptGui = CoreGui:FindFirstChild("RobloxPromptGui")
+                local overlay = promptGui and promptGui:FindFirstChild("promptOverlay")
+                local errPrompt = overlay and overlay:FindFirstChild("ErrorPrompt")
+                if errPrompt and errPrompt:IsA("GuiObject") and errPrompt.Visible then
+                    self:TriggerReconnect("ErrorPrompt")
+                end
+            end
+            task.wait(3)
+        end
+    end)
+
+    -- Upgraded Blackhole Atom Collector loop (unlocked via Button11a OR Reboot >= 1)
+    task.spawn(function()
+        local mySerial = State.RunSerial
+        while State.Running and State.RunSerial == mySerial do
+            local interval = Config.AtomSyncCooldown
+                and self:GetEffectiveAtomCooldown()
+                or math.clamp(tonumber(Config.AtomCollectInterval) or 0.5, 0.05, 2.0)
+            if Config.AutoCollectAtoms and self:IsAtomCollectorUnlocked() then
+                local events = ReplicatedStorage:FindFirstChild("Events")
+                local collectAtom = events and events:FindFirstChild("CollectAtom")
+                if collectAtom then
+                    local ok = SafeUtils.safeFireServer(collectAtom)
+                    if ok then
+                        State.AtomsCollectedSession += 1
                     end
                 end
+            end
+            if Config.AtomCleanVisuals then
+                self:CleanVisualAtoms()
             end
             task.wait(interval)
         end
@@ -3118,6 +3981,13 @@ function ConfigManager:Load(name)
     MiscController:ApplyFPSCap()
     MiscController:ApplyGpuOptimizer(Config.GpuOptimizer)
     MiscController:SetBlackScreen(Config.BlackScreen)
+    MiscController:SetAntiAfk(Config.AntiAfkEnabled)
+    MiscController:SetBlockJumpscares(Config.BlockJumpscares)
+    if Config.AutoRedeemCodes then
+        task.spawn(function()
+            ExtrasController:RedeemAllCodes()
+        end)
+    end
     logActivity("Loaded config: " .. clean)
     return true, clean
 end
@@ -3283,6 +4153,9 @@ local function startEngineLoops()
             end)
             pcall(function()
                 EventsController:Step()
+            end)
+            pcall(function()
+                ExtrasController:Step(GameState:GetSnapshot())
             end)
             local waitTime = math.clamp(tonumber(Config.ScanInterval) or 0.15, 0, 2.0)
             task.wait(waitTime)
@@ -3574,6 +4447,50 @@ local function buildUI()
         Title = "Wait Until No Upgrades Eligible",
         Desc = "Pause auto-reset while enabled upgrade trees still have affordable upgrades.",
     }, function() return Config.ResetWaitUntilNoUpgrades end, function(v) Config.ResetWaitUntilNoUpgrades = v end)
+
+    TabReset:Section({ Title = "Smart Reset ROI & Branch Gates" })
+
+    registerToggle(TabReset, {
+        Title = "Enable Smart Reset ROI Gate",
+        Desc = "Holds Rebirth/Sacrifice/Ascension/UselessRebirth until pending gain >= multiplier x current stat.",
+    }, function() return Config.ResetSmartRoiEnabled end, function(v) Config.ResetSmartRoiEnabled = v end)
+
+    registerSlider(TabReset, {
+        Title = "Min Pending Gain Multiplier (x Current)",
+        Desc = "Required pending gain ratio (e.g. 1.0 = double current, 0 = >0 gain only).",
+        Step = 0.1,
+        Min = 0,
+        Max = 10,
+    }, function() return Config.ResetMinGainMultiplier end, function(v) Config.ResetMinGainMultiplier = v end)
+
+    local resetBranchOrder = { "Main", "Useless", "Halloween" }
+    registerDropdown(TabReset, {
+        Title = "Wait for Upgrades: Branches",
+        Desc = "Branches that pause auto-reset while affordable upgrades remain.",
+        Values = resetBranchOrder,
+        Multi = true,
+        AllowNone = true,
+    }, function()
+        local selected = {}
+        for _, branch in ipairs(resetBranchOrder) do
+            if type(Config.ResetWaitByBranch) ~= "table" or Config.ResetWaitByBranch[branch] ~= false then
+                table.insert(selected, branch)
+            end
+        end
+        return selected
+    end, function(val)
+        local newMap = { Main = false, Useless = false, Halloween = false }
+        if type(val) == "table" then
+            for k, v in pairs(val) do
+                if type(k) == "string" and newMap[k] ~= nil and v == true then
+                    newMap[k] = true
+                elseif type(v) == "string" and newMap[v] ~= nil then
+                    newMap[v] = true
+                end
+            end
+        end
+        Config.ResetWaitByBranch = newMap
+    end)
 
     TabReset:Section({ Title = "Auto Reset Layers (Separate Cooldowns, All Off by Default)" })
 
@@ -4095,9 +5012,188 @@ local function buildUI()
         })
     end
 
+    --// Tab 2D: Extras (Codes, Nametags, Webhooks)
+    local TabExtras = Window:Tab({ Title = "Extras", Icon = "award" })
+    TabExtras:Section({ Title = "Code Redeemer" })
+
+    local codesStatusPara = TabExtras:Paragraph({ Title = "Codes Status", Desc = "Loading..." })
+    local customCodeInput = ""
+
+    registerToggle(TabExtras, {
+        Title = "Auto Redeem Codes on Load",
+        Desc = "Automatically redeems known and scraped codes when a config loads.",
+    }, function() return Config.AutoRedeemCodes end, function(v) Config.AutoRedeemCodes = v end)
+
+    TabExtras:Button({
+        Title = "Redeem All Known / Scraped Codes",
+        Desc = "Scans UpdateLog/UI and redeems all unredeemed codes.",
+        Callback = function()
+            task.spawn(function()
+                local ok, msg = ExtrasController:RedeemAllCodes()
+                WindUI:Notify({ Title = "Codes", Content = tostring(msg), Duration = 3 })
+            end)
+        end,
+    })
+
+    TabExtras:Input({
+        Title = "Custom Code",
+        Placeholder = "Enter code...",
+        Value = "",
+        Callback = function(v)
+            if type(v) == "string" then
+                customCodeInput = v
+            end
+        end,
+    })
+
+    TabExtras:Button({
+        Title = "Redeem Custom Code",
+        Callback = function()
+            task.spawn(function()
+                local ok, msg = ExtrasController:RedeemCode(customCodeInput)
+                WindUI:Notify({ Title = "Codes", Content = tostring(msg), Duration = 3 })
+            end)
+        end,
+    })
+
+    TabExtras:Section({ Title = "Nametag Manager" })
+    local nametagStatusPara = TabExtras:Paragraph({ Title = "Nametag Status", Desc = "Loading..." })
+    local selectedNametag = ExtrasController:GetEquippedNametag()
+    local nametagDropdown = TabExtras:Dropdown({
+        Title = "Unlocked Nametags",
+        Values = ExtrasController:GetOwnedNametags(),
+        Value = selectedNametag,
+        AllowNone = false,
+        Callback = function(v)
+            if type(v) == "string" and v ~= "" then
+                selectedNametag = v
+                if Config.AutoEquipNametag then
+                    Config.PreferredNametag = v
+                end
+            end
+        end,
+    })
+    table.insert(ConfigManager.WidgetRefreshers, function()
+        if nametagDropdown and type(nametagDropdown.Refresh) == "function" then
+            nametagDropdown:Refresh(ExtrasController:GetOwnedNametags())
+        end
+        local target = (type(Config.PreferredNametag) == "string" and Config.PreferredNametag ~= "")
+            and Config.PreferredNametag
+            or ExtrasController:GetEquippedNametag()
+        selectedNametag = target
+        if nametagDropdown and type(nametagDropdown.Select) == "function" then
+            nametagDropdown:Select(target)
+        end
+    end)
+
+    TabExtras:Button({
+        Title = "Equip Selected Nametag",
+        Callback = function()
+            local ok, msg = ExtrasController:EquipNametag(selectedNametag)
+            WindUI:Notify({ Title = "Nametags", Content = ok and ("Equipped: " .. tostring(msg)) or tostring(msg), Duration = 2.5 })
+        end,
+    })
+
+    TabExtras:Button({
+        Title = "Refresh Nametags",
+        Callback = function()
+            local list = ExtrasController:GetOwnedNametags()
+            if nametagDropdown and type(nametagDropdown.Refresh) == "function" then
+                nametagDropdown:Refresh(list)
+            end
+            WindUI:Notify({ Title = "Nametags", Content = string.format("Found %d options", #list), Duration = 2 })
+        end,
+    })
+
+    registerToggle(TabExtras, {
+        Title = "Auto Equip Selected Nametag",
+        Desc = "Re-equips your selected nametag if it resets.",
+    }, function() return Config.AutoEquipNametag end, function(v)
+        Config.AutoEquipNametag = v
+        if v and type(selectedNametag) == "string" and selectedNametag ~= "" then
+            Config.PreferredNametag = selectedNametag
+        end
+    end)
+
+    TabExtras:Section({ Title = "Discord Webhook Milestones" })
+    local webhookStatusPara = TabExtras:Paragraph({ Title = "Webhook Status", Desc = "Idle" })
+
+    registerToggle(TabExtras, {
+        Title = "Enable Milestone Webhooks",
+        Desc = "Sends anonymous milestone alerts (no username/UserId) to your Discord webhook.",
+    }, function() return Config.WebhookEnabled end, function(v) Config.WebhookEnabled = v end)
+
+    local webhookUrlInput = TabExtras:Input({
+        Title = "Discord Webhook URL",
+        Placeholder = "https://discord.com/api/webhooks/...",
+        Value = Config.WebhookUrl,
+        Callback = function(v)
+            if State.ApplyingConfig or not State.UIReady then
+                return
+            end
+            if type(v) == "string" then
+                Config.WebhookUrl = v
+            end
+        end,
+    })
+    table.insert(ConfigManager.WidgetRefreshers, function()
+        if webhookUrlInput and type(webhookUrlInput.Set) == "function" then
+            webhookUrlInput:Set(Config.WebhookUrl or "")
+        end
+    end)
+
+    registerSlider(TabExtras, {
+        Title = "Min Webhook Cooldown (s)",
+        Step = 5,
+        Min = 5,
+        Max = 120,
+    }, function() return Config.WebhookMinIntervalSec end, function(v) Config.WebhookMinIntervalSec = v end)
+
+    local milestoneOrder = { "Reboot", "Prestige", "Studify", "Singularity", "Snowstorm", "MillionUpdate", "Ccuify", "NewGame", "HalloweenLoop" }
+    registerDropdown(TabExtras, {
+        Title = "Tracked Milestones",
+        Values = milestoneOrder,
+        Multi = true,
+        AllowNone = true,
+    }, function()
+        local selected = {}
+        for _, key in ipairs(milestoneOrder) do
+            if type(Config.WebhookMilestones) ~= "table" or Config.WebhookMilestones[key] ~= false then
+                table.insert(selected, key)
+            end
+        end
+        return selected
+    end, function(val)
+        local newMap = {}
+        for _, key in ipairs(milestoneOrder) do
+            newMap[key] = false
+        end
+        if type(val) == "table" then
+            for k, v in pairs(val) do
+                if type(k) == "string" and newMap[k] ~= nil and v == true then
+                    newMap[k] = true
+                elseif type(v) == "string" and newMap[v] ~= nil then
+                    newMap[v] = true
+                end
+            end
+        end
+        Config.WebhookMilestones = newMap
+    end)
+
+    TabExtras:Button({
+        Title = "Send Test Webhook",
+        Callback = function()
+            task.spawn(function()
+                local ok, msg = ExtrasController:SendWebhook("Test Notification", "Webhook connection verified from Vibez's Upgrade Tree.", 0x5865F2)
+                WindUI:Notify({ Title = "Webhook", Content = ok and "Test webhook sent!" or tostring(msg), Duration = 3 })
+            end)
+        end,
+    })
+
     --// Tab 3: Status
     local TabStatus = Window:Tab({ Title = "Status", Icon = "activity" })
     local statusCurrPara = TabStatus:Paragraph({ Title = "Currencies & Income", Desc = "Loading..." })
+    local statusEtaPara = TabStatus:Paragraph({ Title = "Live Progression & Reset ETAs", Desc = "Loading..." })
     local statusTreePara = TabStatus:Paragraph({ Title = "Tree Progress", Desc = "Loading..." })
     local statusQueuePara = TabStatus:Paragraph({ Title = "Next Buyable Queue", Desc = "Loading..." })
     local statusLogPara = TabStatus:Paragraph({ Title = "Recent Activity", Desc = "Idle" })
@@ -4161,12 +5257,69 @@ local function buildUI()
         Desc = "Disables 3D rendering and shows a centered 'Disable Black Screen' button.",
     }, function() return Config.BlackScreen end, function(v) MiscController:SetBlackScreen(v) end)
 
+    registerToggle(TabMisc, {
+        Title = "Anti-AFK (20m Idle Bypass)",
+        Desc = "Prevents Roblox's 20-minute idle disconnect.",
+    }, function() return Config.AntiAfkEnabled end, function(v) MiscController:SetAntiAfk(v) end)
+
+    registerToggle(TabMisc, {
+        Title = "Block Admin Jumpscares",
+        Desc = "Mutes JumpscareSFX and hides admin popup overlays.",
+    }, function() return Config.BlockJumpscares end, function(v) MiscController:SetBlockJumpscares(v) end)
+
+    TabMisc:Button({
+        Title = "Apply Silent AFK Game Settings",
+        Desc = "Enables HideOtherPlayers, MuteMusic, HideEffects, and MuteButtonSFX.",
+        Callback = function()
+            local ok, msg = MiscController:ApplySilentGameSettings()
+            WindUI:Notify({ Title = "AFK Preset", Content = ok and "Silent game settings applied" or tostring(msg), Duration = 2.5 })
+        end,
+    })
+
+    registerToggle(TabMisc, {
+        Title = "Auto Reconnect on Disconnect",
+        Desc = "Automatically rejoins if disconnected or ErrorPrompt appears.",
+    }, function() return Config.AutoReconnect end, function(v) Config.AutoReconnect = v end)
+
+    registerToggle(TabMisc, {
+        Title = "Queue Script Reload on Teleport",
+        Desc = "Uses queue_on_teleport to reload the script after rejoin.",
+    }, function() return Config.AutoQueueOnTeleport end, function(v) Config.AutoQueueOnTeleport = v end)
+
+    local reconnectUrlInput = TabMisc:Input({
+        Title = "Auto-Run Script URL (Optional)",
+        Placeholder = "https://raw.githubusercontent.com/... (blank = local file)",
+        Value = Config.ReconnectScriptUrl,
+        Callback = function(v)
+            if State.ApplyingConfig or not State.UIReady then
+                return
+            end
+            if type(v) == "string" then
+                Config.ReconnectScriptUrl = v
+            end
+        end,
+    })
+    table.insert(ConfigManager.WidgetRefreshers, function()
+        if reconnectUrlInput and type(reconnectUrlInput.Set) == "function" then
+            reconnectUrlInput:Set(Config.ReconnectScriptUrl or "")
+        end
+    end)
+
     TabMisc:Section({ Title = "Blackhole Helper" })
+    local atomStatusPara = TabMisc:Paragraph({ Title = "Atom Collector Status", Desc = "Loading..." })
     registerToggle(TabMisc, {
         Title = "Auto Collect Atoms",
-        Desc = "Fires CollectAtom once unlocked (Ascension Button11a).",
+        Desc = "Fires CollectAtom once unlocked (Ascension Button11a or Reboot >= 1).",
     }, function() return Config.AutoCollectAtoms end, function(v) Config.AutoCollectAtoms = v end)
-    registerSlider(TabMisc, { Title = "Atom Collect Interval (s)", Step = 0.1, Min = 0, Max = 2.0 }, function() return Config.AtomCollectInterval end, function(v) Config.AtomCollectInterval = v end)
+    registerToggle(TabMisc, {
+        Title = "Auto-Sync Cooldown to Upgrades (1.5s -> 0.1s)",
+        Desc = "Matches CollectAtom delay to your owned Blackhole AtomCooldown buttons.",
+    }, function() return Config.AtomSyncCooldown end, function(v) Config.AtomSyncCooldown = v end)
+    registerSlider(TabMisc, { Title = "Manual Atom Collect Interval (s)", Step = 0.05, Min = 0.05, Max = 2.0 }, function() return Config.AtomCollectInterval end, function(v) Config.AtomCollectInterval = v end)
+    registerToggle(TabMisc, {
+        Title = "Clear Visual Atom Clones (FPS Boost)",
+        Desc = "Removes client-side ActiveAtoms models while keeping remote collection active.",
+    }, function() return Config.AtomCleanVisuals end, function(v) Config.AtomCleanVisuals = v end)
 
     --// Tab 5: Configs
     local TabCfg = Window:Tab({ Title = "Configs", Icon = "save" })
@@ -4325,6 +5478,53 @@ local function buildUI()
                     ))
                 end
 
+                if statusEtaPara and type(statusEtaPara.SetDesc) == "function" then
+                    statusEtaPara:SetDesc(ExtrasController:BuildEtaSummary(snap))
+                end
+
+                if codesStatusPara and type(codesStatusPara.SetDesc) == "function" then
+                    local _, redeemedList = ExtrasController:GetRedeemedCodes()
+                    codesStatusPara:SetDesc(string.format(
+                        "Redeemed (%d): %s\nLast Action: %s",
+                        #redeemedList,
+                        #redeemedList > 0 and table.concat(redeemedList, ", ") or "None",
+                        State.LastCodeStatus
+                    ))
+                end
+
+                if nametagStatusPara and type(nametagStatusPara.SetDesc) == "function" then
+                    local ownedTags = ExtrasController:GetOwnedNametags()
+                    nametagStatusPara:SetDesc(string.format(
+                        "Equipped: %s | Unlocked: %d | Auto-Equip: %s",
+                        ExtrasController:GetEquippedNametag(),
+                        math.max(0, #ownedTags - 1),
+                        Config.AutoEquipNametag and ("ON (" .. (Config.PreferredNametag ~= "" and Config.PreferredNametag or "None") .. ")") or "OFF"
+                    ))
+                end
+
+                if webhookStatusPara and type(webhookStatusPara.SetDesc) == "function" then
+                    local validUrl = ExtrasController:IsValidWebhookUrl(Config.WebhookUrl)
+                    webhookStatusPara:SetDesc(string.format(
+                        "Status: %s | URL: %s | Sent: %d | Last: %s",
+                        Config.WebhookEnabled and "ENABLED" or "DISABLED",
+                        validUrl and "Valid" or "Not set / Invalid",
+                        State.WebhooksSent,
+                        State.LastWebhookStatus
+                    ))
+                end
+
+                if atomStatusPara and type(atomStatusPara.SetDesc) == "function" then
+                    local unlocked = MiscController:IsAtomCollectorUnlocked()
+                    local effCd = MiscController:GetEffectiveAtomCooldown()
+                    atomStatusPara:SetDesc(string.format(
+                        "%s | Synced CD: %.2fs | Active Interval: %.2fs | Session Collected: %d",
+                        unlocked and "UNLOCKED" or "LOCKED (Asc Button11a / Reboot 1)",
+                        effCd,
+                        Config.AtomSyncCooldown and effCd or math.clamp(tonumber(Config.AtomCollectInterval) or 0.5, 0.05, 2.0),
+                        State.AtomsCollectedSession
+                    ))
+                end
+
                 if millionStatusPara and type(millionStatusPara.SetDesc) == "function" then
                     local ms = EventsController:GetMillionStatus(snap)
                     local nextUpdTxt = ms.nextUpdateCost and SafeUtils.formatNumber(ms.nextUpdateCost) or "MAXED"
@@ -4419,12 +5619,21 @@ local function buildUI()
                         end
                     end
                     local cdLine = #activeCds > 0 and ("\nLayer Cooldowns: " .. table.concat(activeCds, " | ")) or ""
+                    local gainParts = {}
+                    for _, gLayer in ipairs({ "Rebirth", "Sacrifice", "Ascension", "UselessRebirth" }) do
+                        local pg = ResetLayerController:GetPendingLayerGain(gLayer)
+                        if pg ~= nil then
+                            table.insert(gainParts, gLayer .. ": +" .. SafeUtils.formatNumber(pg))
+                        end
+                    end
+                    local gainLine = #gainParts > 0 and ("\nPending Gains: " .. table.concat(gainParts, " | ")) or ""
                     resetStatusPara:SetDesc(string.format(
-                        "Countdown Remaining: %s | Since Last Buy: %s | Last Reset: %s%s",
+                        "Countdown Remaining: %s | Since Last Buy: %s | Last Reset: %s%s%s",
                         SafeUtils.formatDuration(rem),
                         SafeUtils.formatDuration(sinceBuy),
                         State.LastResetLayer,
-                        cdLine
+                        cdLine,
+                        gainLine
                     ))
                 end
 
@@ -4462,6 +5671,7 @@ local API = {
     ResetLayerController = ResetLayerController,
     StudsController = StudsController,
     EventsController = EventsController,
+    ExtrasController = ExtrasController,
     MiscController = MiscController,
     ConfigManager = ConfigManager,
 }
@@ -4485,6 +5695,15 @@ function API.destroy()
     Config.AutoCcuify = false
     Config.AutoNewGame = false
     Config.AutoBuyHalloweenTree = false
+    Config.AutoCollectAtoms = false
+    Config.AtomCleanVisuals = false
+    Config.AntiAfkEnabled = false
+    Config.AutoReconnect = false
+    Config.AutoQueueOnTeleport = false
+    Config.BlockJumpscares = false
+    Config.AutoRedeemCodes = false
+    Config.AutoEquipNametag = false
+    Config.WebhookEnabled = false
 
     for _, conn in ipairs(State.Connections) do
         pcall(function()
