@@ -1,4 +1,4 @@
-﻿--[[
+--[[
     Vibez's Upgrade Tree â€” Upgrade Autobuyer
     Author: olliE
     Modular state-driven upgrade autobuyer, reset layer controller,

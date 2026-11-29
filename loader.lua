@@ -46,6 +46,7 @@ if not okFetch or type(source) ~= "string" or source == "" then
     return
 end
 
+source = source:gsub("^\239\187\191", "")
 local fn, compileErr = loadstring(source)
 if type(fn) ~= "function" then
     warn(string.format("[UpgradeTreeLoader] Compile error in %s: %s", target.file, tostring(compileErr)))
