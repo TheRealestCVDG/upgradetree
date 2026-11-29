@@ -528,6 +528,12 @@ local DEFAULT_CONFIG = {
         Likes = true,
         Ccu = true,
     },
+    MillionWaitUntilNoUpgrades = true,
+    MillionRlWaitNoUpgrades = {
+        Update = true,
+        Ccuify = true,
+        NewGame = true,
+    },
     AutoMillionUpdate = false,
     MillionUpdateWaitForUpgrades = false,
     AutoCcuify = false,
@@ -544,6 +550,12 @@ local DEFAULT_CONFIG = {
         Pumpkins = true,
         Zombies = true,
         Ghosts = true,
+    },
+    HalloweenWaitUntilNoUpgrades = true,
+    HalloweenRlWaitNoUpgrades = {
+        Zombie = true,
+        Ghost = true,
+        HalloweenLoop = true,
     },
     HalloweenBypassGlobalTimer = false,
 
@@ -1769,6 +1781,8 @@ end
 --// 7. RESET LAYER CONTROLLER
 --// =========================================================================
 
+local EventsController
+
 local ResetLayerController = {
     LastLayerFireAt = {},
     LayerAttempts = {},
@@ -2015,6 +2029,15 @@ function ResetLayerController:GetLayerCooldownRemaining(layerId, now)
     return math.max(0, cd - (now - lastFire))
 end
 
+function ResetLayerController:ShouldWaitForHalloweenRl(layerId)
+    local branchOn = (Config.HalloweenWaitUntilNoUpgrades ~= false)
+        and ((type(Config.ResetWaitByBranch) ~= "table") or (Config.ResetWaitByBranch.Halloween ~= false))
+    if not branchOn then
+        return false
+    end
+    return (type(Config.HalloweenRlWaitNoUpgrades) ~= "table") or (Config.HalloweenRlWaitNoUpgrades[layerId] ~= false)
+end
+
 function ResetLayerController:Step()
     if not State.Running then
         return
@@ -2069,16 +2092,20 @@ function ResetLayerController:Step()
                 branchReady = false
             elseif not bypassTimer and Config.ResetRequireBuySinceReset and (State.LastUpgradeBoughtAtByBranch[branch] or 0) <= (State.LastResetAtByBranch[branch] or 0) then
                 branchReady = false
-            elseif Config.ResetWaitUntilNoUpgrades and waitBranch and (eligibleByBranch[branch] or 0) > 0 then
+            elseif branch ~= "Halloween" and Config.ResetWaitUntilNoUpgrades and waitBranch and (eligibleByBranch[branch] or 0) > 0 then
                 branchReady = false
             end
 
             if branchReady then
                 for _, layerId in ipairs(branchList) do
                     if Config.ResetLayers[layerId] then
+                        local blockedByHalloweenUpgrades = (branch == "Halloween")
+                            and self:ShouldWaitForHalloweenRl(layerId)
+                            and EventsController:HasAvailableEventUpgrades("Halloween", snapshot, now)
                         local lastFire = self.LastLayerFireAt[layerId] or 0
                         local layerCd = self:GetLayerCooldown(layerId)
-                        if (now - lastFire) >= layerCd
+                        if not blockedByHalloweenUpgrades
+                            and (now - lastFire) >= layerCd
                             and not self:IsLayerBlocked(layerId, now)
                             and self:CanTriggerLayer(layerId, snapshot)
                             and self:PassesRoiGate(layerId, snapshot)
@@ -2575,7 +2602,7 @@ end
 --// 7C. EVENTS CONTROLLER (1M EVENT & HALLOWEEN EVENT)
 --// =========================================================================
 
-local EventsController = {
+EventsController = {
     LastTreeBuyAt = { Million = 0, Halloween = 0 },
     LastResetFireAt = {},
 }
@@ -2683,15 +2710,43 @@ function EventsController:GetHalloweenStatus(snapshot)
     }
 end
 
-function EventsController:HasAffordableEventNode(treeId, snapshot)
+function EventsController:HasAvailableEventUpgrades(treeId, snapshot, now)
+    now = now or os.clock()
     snapshot = snapshot or GameState:GetSnapshot()
+
+    local branch = TREE_BRANCH[treeId]
+    local lastBuy = branch and (State.LastUpgradeBoughtAtByBranch[branch] or 0) or 0
+    local lastReset = branch and (State.LastResetAtByBranch[branch] or 0) or 0
+    local settleWindow = math.max(0.35, (tonumber(Config.ScanInterval) or 0.15) * 1.5 + 0.1)
+    if State.SessionBuys > 0 and lastBuy > lastReset and (now - lastBuy) < settleWindow then
+        return true
+    end
+
+    local prefix = treeId .. ":"
+    for key, rec in pairs(State.NodeAttempts) do
+        if string.sub(key, 1, #prefix) == prefix and rec.pendingVerify and (now - (rec.lastAttemptAt or 0)) < 0.45 then
+            return true
+        end
+    end
+
     local scopedCfg = SafeUtils.shallowCopy(Config)
     scopedCfg.EnabledTrees = {
         Million = (treeId == "Million"),
         Halloween = (treeId == "Halloween"),
     }
-    local plan = PurchasePolicy.Evaluate(snapshot, scopedCfg, State.NodeAttempts, os.clock())
-    return (#plan.nearby + #plan.far) > 0
+    local plan = PurchasePolicy.Evaluate(snapshot, scopedCfg, State.NodeAttempts, now)
+    return (#plan.nearby > 0) or (Config.AutoTP == true and #plan.far > 0)
+end
+
+function EventsController:HasAffordableEventNode(treeId, snapshot)
+    return self:HasAvailableEventUpgrades(treeId, snapshot, os.clock())
+end
+
+function EventsController:ShouldWaitForMillionRl(rlId)
+    if Config.MillionWaitUntilNoUpgrades == false then
+        return false
+    end
+    return (type(Config.MillionRlWaitNoUpgrades) ~= "table") or (Config.MillionRlWaitNoUpgrades[rlId] ~= false)
 end
 
 function EventsController:BuyEventTreeOnce(treeId)
@@ -2833,7 +2888,7 @@ function EventsController:TriggerNewGame(force)
     return false, tostring(err)
 end
 
-function EventsController:Step()
+function EventsController:StepTrees()
     if not State.Running then
         return
     end
@@ -2850,7 +2905,13 @@ function EventsController:Step()
             self:BuyEventTreeOnce("Halloween")
         end
     end
+end
 
+function EventsController:StepResets()
+    if not State.Running then
+        return
+    end
+    local now = os.clock()
     local anyMillionReset = Config.AutoNewGame or Config.AutoCcuify or Config.AutoMillionUpdate
     if not anyMillionReset then
         return
@@ -2865,24 +2926,30 @@ function EventsController:Step()
     end
 
     if Config.AutoNewGame and (now - (self.LastResetFireAt.NewGame or 0)) >= self:GetResetCooldown("NewGame") then
-        if self:TriggerNewGame(false) then
+        local blocked = self:ShouldWaitForMillionRl("NewGame") and self:HasAvailableEventUpgrades("Million", getSnap(), now)
+        if not blocked and self:TriggerNewGame(false) then
             return
         end
     end
 
     if Config.AutoCcuify and (now - (self.LastResetFireAt.Ccuify or 0)) >= self:GetResetCooldown("Ccuify") then
-        local blocked = Config.CcuifyWaitForUpgrades and self:HasAffordableEventNode("Million", getSnap())
+        local blocked = self:ShouldWaitForMillionRl("Ccuify") and self:HasAvailableEventUpgrades("Million", getSnap(), now)
         if not blocked and self:TriggerCcuify(false) then
             return
         end
     end
 
     if Config.AutoMillionUpdate and (now - (self.LastResetFireAt.Update or 0)) >= self:GetResetCooldown("Update") then
-        local blocked = Config.MillionUpdateWaitForUpgrades and self:HasAffordableEventNode("Million", getSnap())
+        local blocked = self:ShouldWaitForMillionRl("Update") and self:HasAvailableEventUpgrades("Million", getSnap(), now)
         if not blocked then
             self:TriggerUpdate(false)
         end
     end
+end
+
+function EventsController:Step()
+    self:StepTrees()
+    self:StepResets()
 end
 
 --// =========================================================================
@@ -4146,13 +4213,16 @@ local function startEngineLoops()
                 end)
             end
             pcall(function()
+                EventsController:StepTrees()
+            end)
+            pcall(function()
                 ResetLayerController:Step()
             end)
             pcall(function()
                 StudsController:Step()
             end)
             pcall(function()
-                EventsController:Step()
+                EventsController:StepResets()
             end)
             pcall(function()
                 ExtrasController:Step(GameState:GetSnapshot())
@@ -4490,6 +4560,8 @@ local function buildUI()
             end
         end
         Config.ResetWaitByBranch = newMap
+        Config.HalloweenWaitUntilNoUpgrades = (newMap.Halloween == true)
+        ConfigManager:RefreshAllWidgets()
     end)
 
     TabReset:Section({ Title = "Auto Reset Layers (Separate Cooldowns, All Off by Default)" })
@@ -4820,7 +4892,12 @@ local function buildUI()
         end,
     })
 
-    TabEvents:Section({ Title = "1M Event Resets (Separate Cooldowns)" })
+    TabEvents:Section({ Title = "1M Event RLs (Separate Cooldowns)" })
+
+    registerToggle(TabEvents, {
+        Title = "1M RLs: Wait Until No Upgrades Available",
+        Desc = "Master gate: pauses 1M Event RLs while affordable 1M upgrades remain or are settling.",
+    }, function() return Config.MillionWaitUntilNoUpgrades end, function(v) Config.MillionWaitUntilNoUpgrades = v end)
 
     registerToggle(TabEvents, {
         Title = "Auto Update (0 -> 10)",
@@ -4838,9 +4915,9 @@ local function buildUI()
     end)
 
     registerToggle(TabEvents, {
-        Title = "Update: Wait for Affordable 1M Upgrades",
-        Desc = "Delays Auto Update while affordable 1M Event upgrades remain.",
-    }, function() return Config.MillionUpdateWaitForUpgrades end, function(v) Config.MillionUpdateWaitForUpgrades = v end)
+        Title = "Update: Wait Until No Upgrades Available",
+        Desc = "Delays Auto Update while affordable 1M upgrades remain or are settling.",
+    }, function() return Config.MillionRlWaitNoUpgrades.Update ~= false end, function(v) Config.MillionRlWaitNoUpgrades.Update = v end)
 
     TabEvents:Button({
         Title = "Trigger Update Now",
@@ -4874,9 +4951,9 @@ local function buildUI()
     }, function() return Config.MinCcuifyGain end, function(v) Config.MinCcuifyGain = v end)
 
     registerToggle(TabEvents, {
-        Title = "CCU-Ify: Wait for Affordable 1M Upgrades",
-        Desc = "Delays Auto CCU-Ify while affordable 1M Event upgrades remain.",
-    }, function() return Config.CcuifyWaitForUpgrades end, function(v) Config.CcuifyWaitForUpgrades = v end)
+        Title = "CCU-Ify: Wait Until No Upgrades Available",
+        Desc = "Delays Auto CCU-Ify while affordable 1M upgrades remain or are settling.",
+    }, function() return Config.MillionRlWaitNoUpgrades.Ccuify ~= false end, function(v) Config.MillionRlWaitNoUpgrades.Ccuify = v end)
 
     TabEvents:Button({
         Title = "Trigger CCU-Ify Now",
@@ -4900,6 +4977,11 @@ local function buildUI()
     }, function() return EventsController:GetResetCooldown("NewGame") end, function(v)
         Config.EventResetCooldowns.NewGame = v
     end)
+
+    registerToggle(TabEvents, {
+        Title = "New Game: Wait Until No Upgrades Available",
+        Desc = "Delays Auto New Game Loop while affordable 1M upgrades remain or are settling.",
+    }, function() return Config.MillionRlWaitNoUpgrades.NewGame ~= false end, function(v) Config.MillionRlWaitNoUpgrades.NewGame = v end)
 
     TabEvents:Button({
         Title = "Trigger New Game Now",
@@ -4964,7 +5046,18 @@ local function buildUI()
         end,
     })
 
-    TabEvents:Section({ Title = "Halloween Resets (Synced & Separate Cooldowns)" })
+    TabEvents:Section({ Title = "Halloween Event RLs (Synced & Separate Cooldowns)" })
+
+    registerToggle(TabEvents, {
+        Title = "Halloween RLs: Wait Until No Upgrades Available",
+        Desc = "Master gate: pauses Halloween RLs while affordable Halloween upgrades remain or are settling.",
+    }, function() return Config.HalloweenWaitUntilNoUpgrades end, function(v)
+        Config.HalloweenWaitUntilNoUpgrades = v
+        if type(Config.ResetWaitByBranch) == "table" then
+            Config.ResetWaitByBranch.Halloween = v
+        end
+        ConfigManager:RefreshAllWidgets()
+    end)
 
     registerToggle(TabEvents, {
         Title = "Halloween: Bypass Global Countdown Timer",
@@ -4997,6 +5090,13 @@ local function buildUI()
         end, function(v)
             Config.ResetLayerCooldowns[hDef.id] = v
             ConfigManager:RefreshAllWidgets()
+        end)
+
+        registerToggle(TabEvents, {
+            Title = hDef.id .. ": Wait Until No Upgrades Available",
+            Desc = "Delays " .. hDef.id .. " while affordable Halloween upgrades remain or are settling.",
+        }, function() return Config.HalloweenRlWaitNoUpgrades[hDef.id] ~= false end, function(v)
+            Config.HalloweenRlWaitNoUpgrades[hDef.id] = v
         end)
 
         TabEvents:Button({
