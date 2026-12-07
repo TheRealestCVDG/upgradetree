@@ -427,6 +427,7 @@ local LAYER_REWARD_STAT = {
 
 local DEFAULT_CONFIG = {
     AutoBuyEnabled = false,
+    AutoBuyUselessTree = false,
     ScanInterval = 0.15,
     MaxBuysPerTick = 10,
     Strategy = "Cheapest", -- "Cheapest", "Most Expensive", "Tree Order", "Nearest"
@@ -1714,7 +1715,20 @@ function UpgradeAutobuyer:FireNode(node, now)
     return ok
 end
 
-function UpgradeAutobuyer:Step(isManual)
+function UpgradeAutobuyer:GetPurchaseConfig(isManual, onlyUseless)
+    local scopedCfg = SafeUtils.shallowCopy(Config)
+    scopedCfg.EnabledTrees = {}
+    for treeId, enabled in pairs(Config.EnabledTrees) do
+        if TREE_BRANCH[treeId] == "Useless" then
+            scopedCfg.EnabledTrees[treeId] = enabled and (onlyUseless == true or (not isManual and Config.AutoBuyUselessTree == true))
+        else
+            scopedCfg.EnabledTrees[treeId] = enabled and not onlyUseless and (isManual or Config.AutoBuyEnabled == true)
+        end
+    end
+    return scopedCfg
+end
+
+function UpgradeAutobuyer:Step(isManual, onlyUseless)
     if not State.Running then
         return 0
     end
@@ -1723,7 +1737,8 @@ function UpgradeAutobuyer:Step(isManual)
     local snapshot = GameState:GetSnapshot()
     self:ReconcileAttempts(snapshot, now)
 
-    local plan = PurchasePolicy.Evaluate(snapshot, Config, State.NodeAttempts, now)
+    local scopedCfg = self:GetPurchaseConfig(isManual, onlyUseless)
+    local plan = PurchasePolicy.Evaluate(snapshot, scopedCfg, State.NodeAttempts, now)
     local maxBuys = math.max(1, math.floor(tonumber(Config.MaxBuysPerTick) or 10))
     local fired = 0
 
@@ -1750,7 +1765,9 @@ function UpgradeAutobuyer:Step(isManual)
             if settle > 0 then
                 task.wait(settle)
             end
-            if State.Running and State.RunSerial == mySerial and (isManual or Config.AutoBuyEnabled) then
+            local targetEnabled = (TREE_BRANCH[target.treeId] == "Useless" and Config.AutoBuyUselessTree)
+                or (TREE_BRANCH[target.treeId] ~= "Useless" and Config.AutoBuyEnabled)
+            if State.Running and State.RunSerial == mySerial and (isManual or targetEnabled) then
                 if self:FireNode(target, os.clock()) then
                     fired += 1
                     logActivity(string.format("TP+Buy [%s] %s", target.treeId, target.title))
@@ -1775,6 +1792,10 @@ end
 
 function UpgradeAutobuyer:BuyOnce()
     return self:Step(true)
+end
+
+function UpgradeAutobuyer:BuyUselessOnce()
+    return self:Step(true, true)
 end
 
 --// =========================================================================
@@ -2059,7 +2080,13 @@ function ResetLayerController:Step()
 
     local eligibleByBranch = { Main = 0, Useless = 0, Halloween = 0 }
     if Config.ResetWaitUntilNoUpgrades then
-        local plan = PurchasePolicy.Evaluate(snapshot, Config, State.NodeAttempts, now)
+        local resetCfg = SafeUtils.shallowCopy(Config)
+        resetCfg.EnabledTrees = SafeUtils.shallowCopy(Config.EnabledTrees)
+        if not Config.AutoBuyUselessTree then
+            resetCfg.EnabledTrees.Extra = false
+            resetCfg.EnabledTrees.UselessRebirth = false
+        end
+        local plan = PurchasePolicy.Evaluate(snapshot, resetCfg, State.NodeAttempts, now)
         for _, node in ipairs(plan.nearby) do
             local b = TREE_BRANCH[node.treeId]
             if b then
@@ -4207,7 +4234,7 @@ local function startEngineLoops()
     task.spawn(function()
         local mySerial = State.RunSerial
         while State.Running and State.RunSerial == mySerial do
-            if Config.AutoBuyEnabled then
+            if Config.AutoBuyEnabled or Config.AutoBuyUselessTree then
                 pcall(function()
                     UpgradeAutobuyer:Step(false)
                 end)
@@ -4362,7 +4389,7 @@ local function buildUI()
 
     registerToggle(TabAuto, {
         Title = "Enable Upgrade Autobuyer",
-        Desc = "Automatically buys unlocked & affordable upgrades across selected trees (excludes reset buttons).",
+        Desc = "Automatically buys unlocked & affordable upgrades across selected trees. Useless trees are controlled in Optional.",
     }, function() return Config.AutoBuyEnabled end, function(v)
         Config.AutoBuyEnabled = v
         logActivity(v and "Autobuyer ENABLED" or "Autobuyer DISABLED")
@@ -4398,23 +4425,29 @@ local function buildUI()
         end
     end)
 
+    local mainTreeOrder = {}
+    for _, id in ipairs(TREE_ORDER) do
+        if TREE_BRANCH[id] ~= "Useless" then
+            table.insert(mainTreeOrder, id)
+        end
+    end
     registerDropdown(TabAuto, {
         Title = "Enabled Upgrade Trees",
         Desc = "Select which upgrade trees the autobuyer can purchase from.",
-        Values = TREE_ORDER,
+        Values = mainTreeOrder,
         Multi = true,
         AllowNone = true,
     }, function()
         local selected = {}
-        for _, id in ipairs(TREE_ORDER) do
+        for _, id in ipairs(mainTreeOrder) do
             if Config.EnabledTrees[id] then
                 table.insert(selected, id)
             end
         end
         return selected
     end, function(v)
-        local newMap = {}
-        for _, id in ipairs(TREE_ORDER) do
+        local newMap = SafeUtils.shallowCopy(Config.EnabledTrees)
+        for _, id in ipairs(mainTreeOrder) do
             newMap[id] = false
         end
         if type(v) == "table" then
@@ -4485,6 +4518,41 @@ local function buildUI()
         Title = "Return to Origin After TP",
         Desc = "Returns character to starting position once far queue empties.",
     }, function() return Config.ReturnToOrigin end, function(v) Config.ReturnToOrigin = v end)
+
+    --// Optional: Useless Tree
+    local TabOptional = Window:Tab({ Title = "Optional", Icon = "list-plus" })
+    TabOptional:Section({ Title = "Useless Tree Upgrade Buyer" })
+    TabOptional:Paragraph({
+        Title = "Optional Automation",
+        Desc = "Runs independently of the main autobuyer. Shares its strategy, scan interval, buy limit, reserve, and range / Auto-TP settings. Useless Rebirth resets are in Reset Layers.",
+    })
+
+    registerToggle(TabOptional, {
+        Title = "Enable Useless Tree Autobuyer",
+        Desc = "Automatically buys unlocked, affordable upgrades in the selected Useless trees. Off by default.",
+    }, function() return Config.AutoBuyUselessTree end, function(v)
+        Config.AutoBuyUselessTree = v
+        logActivity(v and "Useless tree autobuyer ENABLED" or "Useless tree autobuyer DISABLED")
+    end)
+
+    registerToggle(TabOptional, {
+        Title = "Buy Extra / Useless Upgrades",
+        Desc = "Includes the Points unlock path to the Useless Zone and the Useless Points upgrades.",
+    }, function() return Config.EnabledTrees.Extra end, function(v) Config.EnabledTrees.Extra = v end)
+
+    registerToggle(TabOptional, {
+        Title = "Buy Useless Rebirth Upgrades",
+        Desc = "Buys upgrades with Useless Rebirth Points once the island is unlocked; excludes the reset button.",
+    }, function() return Config.EnabledTrees.UselessRebirth end, function(v) Config.EnabledTrees.UselessRebirth = v end)
+
+    TabOptional:Button({
+        Title = "Buy Useless Tree Once",
+        Desc = "Runs one purchase pass for the selected Useless trees without enabling automation.",
+        Callback = function()
+            local count = UpgradeAutobuyer:BuyUselessOnce()
+            WindUI:Notify({ Title = "Useless Tree", Content = "Fired " .. tostring(count) .. " upgrade(s).", Duration = 2.5 })
+        end,
+    })
 
     --// Tab 2: Reset Layers
     local TabReset = Window:Tab({ Title = "Reset Layers", Icon = "refresh-cw" })
@@ -5524,7 +5592,7 @@ local function buildUI()
         Title = "Copy Diagnostics Report",
         Callback = function()
             local snap = GameState:GetSnapshot()
-            local plan = PurchasePolicy.Evaluate(snap, Config, State.NodeAttempts, os.clock())
+            local plan = PurchasePolicy.Evaluate(snap, UpgradeAutobuyer:GetPurchaseConfig(false), State.NodeAttempts, os.clock())
             local report = string.format(
                 "PlaceId=%d | RunSerial=%d | SessionBuys=%d | TickRuns=%d | Nodes=%d | Nearby=%d | Far=%d | Blocked=%d",
                 game.PlaceId,
@@ -5560,7 +5628,7 @@ local function buildUI()
             pcall(function()
                 local now = os.clock()
                 local snap = GameState:GetSnapshot()
-                local plan = PurchasePolicy.Evaluate(snap, Config, State.NodeAttempts, now)
+                local plan = PurchasePolicy.Evaluate(snap, UpgradeAutobuyer:GetPurchaseConfig(false), State.NodeAttempts, now)
                 local c = snap.currencies
 
                 if statusCurrPara and type(statusCurrPara.SetDesc) == "function" then
@@ -5783,6 +5851,7 @@ function API.destroy()
     State.Running = false
     State.RunSerial += 1
     Config.AutoBuyEnabled = false
+    Config.AutoBuyUselessTree = false
     Config.AutoStudClick = false
     Config.AutoStudUpgrades = false
     Config.AutoBuyStudTrees = false
