@@ -1812,7 +1812,7 @@ function UpgradeAutobuyer:GetPurchaseConfig(isManual, onlyUseless)
     return scopedCfg
 end
 
-function UpgradeAutobuyer:Step(isManual, onlyUseless)
+function UpgradeAutobuyer:Step(isManual, onlyUseless, resettingBranches)
     if not State.Running then
         return 0
     end
@@ -1822,6 +1822,11 @@ function UpgradeAutobuyer:Step(isManual, onlyUseless)
     self:ReconcileAttempts(snapshot, now)
 
     local scopedCfg = self:GetPurchaseConfig(isManual, onlyUseless)
+    if not isManual and resettingBranches then
+        for treeId in pairs(scopedCfg.EnabledTrees) do
+            if resettingBranches[TREE_BRANCH[treeId]] then scopedCfg.EnabledTrees[treeId] = false end
+        end
+    end
     local plan = PurchasePolicy.Evaluate(snapshot, scopedCfg, State.NodeAttempts, now)
     local maxBuys = math.max(1, math.floor(tonumber(Config.MaxBuysPerTick) or 10))
     local fired = 0
@@ -1888,9 +1893,12 @@ end
 
 local EventsController
 
+local RESET_REQUIREMENT_STAT = { DarkMatter = "Matter", Reboot = "DarkMatter" }
+
 local ResetLayerController = {
     LastLayerFireAt = {},
     LayerAttempts = {},
+    WaitingReasons = {},
 }
 
 function ResetLayerController:ClearLayerBackoff()
@@ -1902,10 +1910,10 @@ function ResetLayerController:CanTriggerLayer(layerId, snapshot)
     local o = snapshot.ownedByTree
 
     if layerId == "Rebirth" then
-        return o.Basic["Button10"] == true and c.Points >= 100000
+        return o.Basic["Button10"] == true and c.Points >= 100000, "Needs Basic #10 and 100k Points"
     elseif layerId == "Prestige" then
         if o.Basic["Button10"] ~= true or c.Prestige >= 5 then
-            return false
+            return false, c.Prestige >= 5 and "Prestige complete" or "Needs Basic #10"
         end
         local rb = Workspace:FindFirstChild("RebirthButtons")
         local pb1 = rb and rb:FindFirstChild("PrestigeButton1")
@@ -1913,61 +1921,75 @@ function ResetLayerController:CanTriggerLayer(layerId, snapshot)
         local priceObj = bs and bs:FindFirstChild("Price")
         local cd = pb1 and pb1:FindFirstChildOfClass("ClickDetector")
         if priceObj and cd then
-            return c.RebirthPoints >= (tonumber(priceObj.Value) or math.huge)
+            return c.RebirthPoints >= (tonumber(priceObj.Value) or math.huge), "Needs " .. SafeUtils.formatNumber(tonumber(priceObj.Value) or 0) .. " Rebirth Points"
         end
-        return false
+        return false, "Prestige button not loaded"
     elseif layerId == "Sacrifice" then
-        return c.Prestige >= 5
+        return c.Prestige >= 5, "Needs Prestige 5"
     elseif layerId == "Ascension" then
-        return o.Sacrifice["Button38"] == true and c.Prestige >= 5 and c.Sacrifices >= 2500000
+        return o.Sacrifice["Button38"] == true and c.Prestige >= 5 and c.Sacrifices >= 2500000, "Needs Sacrifice #38, Prestige 5 and 2.5M Sacrifices"
     elseif layerId == "DarkMatter" then
-        return (o.Blackhole["Button11m"] == true or c.DarkMatter > 0) and c.Matter > 0
+        return (o.Blackhole["Button11m"] == true or c.DarkMatter > 0) and c.Matter > 0, "Needs Matter and the Dark Matter unlock"
     elseif layerId == "Reboot" then
-        local requiredDM = 10
-        if c.Reboot >= 8 then
+        local requiredDM = 5
+        if c.Reboot >= 9 then
             requiredDM = 100
-        elseif c.Reboot == 7 then
+        elseif c.Reboot >= 8 then
             requiredDM = 75
-        elseif c.Reboot == 6 then
+        elseif c.Reboot >= 7 then
             requiredDM = 50
-        elseif c.Reboot == 5 then
+        elseif c.Reboot >= 6 then
             requiredDM = 25
+        elseif c.Reboot >= 3 then
+            requiredDM = 10
         end
-        return c.DarkMatter >= requiredDM
+        return c.DarkMatter >= requiredDM, "Needs " .. tostring(requiredDM) .. " Dark Matter"
     elseif layerId == "UselessRebirth" then
-        return o.Extra["UselessButton20"] == true and c.UselessPoints >= 10000000
+        return o.Extra["UselessButton20"] == true and c.UselessPoints >= 10000000, "Needs Useless #20 and 10M Useless Points"
     elseif layerId == "Zombie" then
-        return (o.Halloween["Button15p"] == true or c.Zombies > 0) and c.Pumpkins >= 1000000000
+        return (o.Halloween["Button15p"] == true or c.Zombies > 0) and c.Pumpkins >= 1000000000, "Needs Pumpkin #15 and 1B Pumpkins"
     elseif layerId == "Ghost" then
-        return (o.Halloween["Button11z"] == true or c.Ghosts > 0) and c.Zombies >= 500
+        return (o.Halloween["Button11z"] == true or c.Ghosts > 0) and c.Zombies >= 500, "Needs Zombie #11 and 500 Zombies"
     elseif layerId == "HalloweenLoop" then
-        return (o.Halloween["Button31g"] == true or c.HalloweenLoop > 0) and c.Ghosts > 0
+        return (o.Halloween["Button31g"] == true or c.HalloweenLoop > 0) and c.Ghosts > 0, "Needs Ghost #31 and Ghosts"
     end
     return false
+end
+
+function ResetLayerController:ConfirmLayer(layerId)
+    if not State.Running then return end
+    local rec = self.LayerAttempts[layerId]
+    local confirmedAt = rec and rec.firedAt or os.clock()
+    self.LayerAttempts[layerId] = nil
+    self.WaitingReasons[layerId] = "Confirmed"
+    if confirmedAt >= State.LastResetAt then State.LastResetLayer = layerId end
+    State.LastResetAt = math.max(State.LastResetAt, confirmedAt)
+    self.LastLayerFireAt[layerId] = math.max(self.LastLayerFireAt[layerId] or 0, confirmedAt)
+    local branch = LAYER_BRANCH[layerId]
+    if branch then
+        State.LastResetAtByBranch[branch] = math.max(State.LastResetAtByBranch[branch] or 0, confirmedAt)
+        for key in pairs(State.NodeAttempts) do
+            local treeId = string.match(key, "^([^:]+):")
+            if treeId and TREE_BRANCH[treeId] == branch then State.NodeAttempts[key] = nil end
+        end
+    end
+    logActivity("Confirmed Reset Layer: " .. layerId)
 end
 
 function ResetLayerController:ReconcileLayerAttempts(snapshot, now)
     now = now or os.clock()
     for layerId, rec in pairs(self.LayerAttempts) do
-        local statName = LAYER_REWARD_STAT[layerId]
-        local currVal = statName and snapshot.currencies[statName] or nil
-        if type(currVal) == "number" and currVal > (rec.prevStat or 0) then
-            self.LayerAttempts[layerId] = nil
-            local branch = LAYER_BRANCH[layerId]
-            if branch then
-                State.LastResetAtByBranch[branch] = now
-                for key, _ in pairs(State.NodeAttempts) do
-                    local treeId = string.match(key, "^([^:]+):")
-                    if treeId and TREE_BRANCH[treeId] == branch then
-                        State.NodeAttempts[key] = nil
-                    end
-                end
-            end
-        elseif rec.pending and (now - (rec.firedAt or 0)) >= 0.4 then
+        if rec.pending and (now - (rec.firedAt or 0)) >= 0.4 then
             rec.pending = false
             rec.fails = (rec.fails or 0) + 1
             local delay = math.min(4.0, 0.5 * (2 ^ (rec.fails - 1)))
             rec.nextRetryAt = now + delay
+        end
+        local inputStat = RESET_REQUIREMENT_STAT[layerId]
+        local inputValue = inputStat and snapshot.currencies[inputStat]
+        if not rec.pending and type(inputValue) == "number" and inputValue > (rec.inputValue or math.huge) then
+            rec.nextRetryAt = nil
+            rec.fails = 0
         end
     end
 end
@@ -2044,18 +2066,18 @@ function ResetLayerController:PassesRoiGate(layerId, snapshot)
 end
 
 function ResetLayerController:FireLayer(layerId, snapshot)
+    if not State.Running then return false end
     local now = os.clock()
-    local statName = LAYER_REWARD_STAT[layerId]
-    local prevStat = 0
-    if snapshot and statName and type(snapshot.currencies[statName]) == "number" then
-        prevStat = snapshot.currencies[statName]
-    else
-        local cur = GameState:GetCurrencies()
-        if statName and type(cur[statName]) == "number" then
-            prevStat = cur[statName]
-        end
-    end
-
+    local inputStat = RESET_REQUIREMENT_STAT[layerId]
+    local currencies = snapshot and snapshot.currencies or GameState:GetCurrencies()
+    local prevRec = self.LayerAttempts[layerId]
+    local attempt = {
+        pending = true,
+        firedAt = now,
+        fails = prevRec and prevRec.fails or 0,
+        inputValue = inputStat and currencies[inputStat] or nil,
+    }
+    self.LayerAttempts[layerId] = attempt
     local ok = false
     if layerId == "Prestige" then
         local rb = Workspace:FindFirstChild("RebirthButtons")
@@ -2079,23 +2101,19 @@ function ResetLayerController:FireLayer(layerId, snapshot)
         end
     end
 
+    if not State.Running then
+        self.LayerAttempts[layerId] = nil
+        return false
+    end
     if ok then
-        State.LastResetAt = now
-        State.LastResetLayer = layerId
-        self.LastLayerFireAt[layerId] = now
-        local branch = LAYER_BRANCH[layerId]
-        if branch then
-            State.LastResetAtByBranch[branch] = now
+        self.LastLayerFireAt[layerId] = math.max(self.LastLayerFireAt[layerId] or 0, now)
+        if self.LayerAttempts[layerId] == attempt then
+            self.WaitingReasons[layerId] = "Awaiting server confirmation"
+            logActivity("Requested Reset Layer: " .. layerId)
         end
-        local prevRec = self.LayerAttempts[layerId]
-        self.LayerAttempts[layerId] = {
-            pending = true,
-            firedAt = now,
-            prevStat = prevStat,
-            fails = prevRec and prevRec.fails or 0,
-            nextRetryAt = nil,
-        }
-        logActivity("Triggered Reset Layer: " .. layerId)
+    else
+        if self.LayerAttempts[layerId] == attempt then self.LayerAttempts[layerId] = prevRec end
+        self.WaitingReasons[layerId] = "Reset remote / button unavailable or request failed"
     end
     return ok
 end
@@ -2143,6 +2161,20 @@ function ResetLayerController:ShouldWaitForHalloweenRl(layerId)
     return (type(Config.HalloweenRlWaitNoUpgrades) ~= "table") or (Config.HalloweenRlWaitNoUpgrades[layerId] ~= false)
 end
 
+function ResetLayerController:GetLayerWaitReason(layerId, snapshot, now)
+    local cooldown = self:GetLayerCooldownRemaining(layerId, now)
+    if cooldown > 0 then return string.format("Cooldown %.1fs", cooldown) end
+    local rec = self.LayerAttempts[layerId]
+    if rec and self:IsLayerBlocked(layerId, now) then
+        if rec.pending then return "Awaiting server confirmation" end
+        return string.format("No confirmation; retry in %.1fs", math.max(0, (rec.nextRetryAt or now) - now))
+    end
+    local ready, reason = self:CanTriggerLayer(layerId, snapshot)
+    if not ready then return reason or "Requirements not met" end
+    if not self:PassesRoiGate(layerId, snapshot) then return "Waiting for ROI target" end
+    return nil
+end
+
 function ResetLayerController:Step()
     if not State.Running then
         return
@@ -2154,6 +2186,7 @@ function ResetLayerController:Step()
             break
         end
     end
+    self.WaitingReasons = {}
     if not anyEnabled then
         return
     end
@@ -2164,12 +2197,7 @@ function ResetLayerController:Step()
 
     local eligibleByBranch = { Main = 0, Useless = 0, Halloween = 0 }
     if Config.ResetWaitUntilNoUpgrades then
-        local resetCfg = SafeUtils.shallowCopy(Config)
-        resetCfg.EnabledTrees = SafeUtils.shallowCopy(Config.EnabledTrees)
-        if not Config.AutoBuyUselessTree then
-            resetCfg.EnabledTrees.Extra = false
-            resetCfg.EnabledTrees.UselessRebirth = false
-        end
+        local resetCfg = UpgradeAutobuyer:GetPurchaseConfig(false)
         local plan = PurchasePolicy.Evaluate(snapshot, resetCfg, State.NodeAttempts, now)
         for _, node in ipairs(plan.nearby) do
             local b = TREE_BRANCH[node.treeId]
@@ -2177,14 +2205,15 @@ function ResetLayerController:Step()
                 eligibleByBranch[b] = (eligibleByBranch[b] or 0) + 1
             end
         end
-        for _, node in ipairs(plan.far) do
-            local b = TREE_BRANCH[node.treeId]
-            if b then
-                eligibleByBranch[b] = (eligibleByBranch[b] or 0) + 1
+        if Config.AutoTP then
+            for _, node in ipairs(plan.far) do
+                local b = TREE_BRANCH[node.treeId]
+                if b then eligibleByBranch[b] = (eligibleByBranch[b] or 0) + 1 end
             end
         end
     end
 
+    local resettingBranches = {}
     for _, branch in ipairs(RESET_BRANCH_ORDER) do
         local branchList = RESET_BRANCH_PRIORITY[branch]
         local branchEnabled = false
@@ -2196,39 +2225,49 @@ function ResetLayerController:Step()
         end
 
         if branchEnabled then
-            local branchReady = true
+            local branchReason
             local bypassTimer = (branch == "Halloween" and Config.HalloweenBypassGlobalTimer == true)
             local waitBranch = (type(Config.ResetWaitByBranch) ~= "table") or (Config.ResetWaitByBranch[branch] ~= false)
             if not bypassTimer and self:GetCountdownRemaining(now, branch) > 0 then
-                branchReady = false
+                branchReason = string.format("Countdown %.1fs", self:GetCountdownRemaining(now, branch))
             elseif not bypassTimer and Config.ResetRequireBuySinceReset and (State.LastUpgradeBoughtAtByBranch[branch] or 0) <= (State.LastResetAtByBranch[branch] or 0) then
-                branchReady = false
+                branchReason = "Waiting for a purchase since the last confirmed reset"
             elseif branch ~= "Halloween" and Config.ResetWaitUntilNoUpgrades and waitBranch and (eligibleByBranch[branch] or 0) > 0 then
-                branchReady = false
+                branchReason = "Waiting for affordable upgrades"
             end
 
-            if branchReady then
+            local requestedLayer
+            for _, layerId in ipairs(branchList) do
+                local rec = self.LayerAttempts[layerId]
+                if rec and rec.pending and self:IsLayerBlocked(layerId, now) then
+                    requestedLayer = layerId
+                    break
+                end
+            end
+            do
                 for _, layerId in ipairs(branchList) do
                     if Config.ResetLayers[layerId] then
                         local blockedByHalloweenUpgrades = (branch == "Halloween")
                             and self:ShouldWaitForHalloweenRl(layerId)
                             and EventsController:HasAvailableEventUpgrades("Halloween", snapshot, now)
-                        local lastFire = self.LastLayerFireAt[layerId] or 0
-                        local layerCd = self:GetLayerCooldown(layerId)
-                        if not blockedByHalloweenUpgrades
-                            and (now - lastFire) >= layerCd
-                            and not self:IsLayerBlocked(layerId, now)
-                            and self:CanTriggerLayer(layerId, snapshot)
-                            and self:PassesRoiGate(layerId, snapshot)
-                        then
-                            self:FireLayer(layerId, snapshot)
-                            break
+                        local reason = branchReason
+                            or (blockedByHalloweenUpgrades and "Waiting for Halloween upgrades")
+                            or self:GetLayerWaitReason(layerId, snapshot, now)
+                        self.WaitingReasons[layerId] = reason or "Ready"
+                        if not reason then
+                            if requestedLayer then
+                                self.WaitingReasons[layerId] = "Waiting for priority: " .. requestedLayer
+                            elseif self:FireLayer(layerId, snapshot) then
+                                requestedLayer = layerId
+                            end
                         end
                     end
                 end
             end
+            if requestedLayer then resettingBranches[branch] = true end
         end
     end
+    return resettingBranches
 end
 
 --// =========================================================================
@@ -2999,7 +3038,7 @@ function EventsController:TriggerNewGame(force)
     return false, tostring(err)
 end
 
-function EventsController:StepTrees()
+function EventsController:StepTrees(resettingBranches)
     if not State.Running then
         return
     end
@@ -3011,7 +3050,8 @@ function EventsController:StepTrees()
         end
     end
 
-    if Config.AutoBuyHalloweenTree and not (Config.AutoBuyEnabled and Config.EnabledTrees.Halloween) then
+    if Config.AutoBuyHalloweenTree and not (resettingBranches and resettingBranches.Halloween)
+        and not (Config.AutoBuyEnabled and Config.EnabledTrees.Halloween) then
         if (now - (self.LastTreeBuyAt.Halloween or 0)) >= 0.2 then
             self:BuyEventTreeOnce("Halloween")
         end
@@ -4264,6 +4304,15 @@ local function bindGameEvents()
             end
         end
 
+        for _, def in ipairs(RESET_LAYER_DEFS) do
+            local confirmation = events:FindFirstChild("Trigger" .. def.id)
+            if confirmation and confirmation:IsA("RemoteEvent") then
+                trackConn(confirmation.OnClientEvent:Connect(function()
+                    ResetLayerController:ConfirmLayer(def.id)
+                end))
+            end
+        end
+
         local resetAttemptClear = {
             TriggerUpdate = "Million:",
             TriggerCcuify = "Million:",
@@ -4318,16 +4367,21 @@ local function startEngineLoops()
     task.spawn(function()
         local mySerial = State.RunSerial
         while State.Running and State.RunSerial == mySerial do
+            local resetOk, resetResult = pcall(function()
+                return ResetLayerController:Step()
+            end)
+            if not resetOk and ResetLayerController.LastError ~= tostring(resetResult) then
+                logActivity("Reset controller error: " .. tostring(resetResult))
+            end
+            ResetLayerController.LastError = not resetOk and tostring(resetResult) or nil
+            local resettingBranches = resetOk and resetResult or nil
             if Config.AutoBuyEnabled or Config.AutoBuyUselessTree then
                 pcall(function()
-                    UpgradeAutobuyer:Step(false)
+                    UpgradeAutobuyer:Step(false, false, resettingBranches)
                 end)
             end
             pcall(function()
-                EventsController:StepTrees()
-            end)
-            pcall(function()
-                ResetLayerController:Step()
+                EventsController:StepTrees(resettingBranches)
             end)
             pcall(function()
                 StudsController:Step()
@@ -4643,7 +4697,7 @@ local function buildUI()
     TabReset:Section({ Title = "Countdown Timer (From Latest Upgrade Bought)" })
 
     local resetStatusPara = TabReset:Paragraph({
-        Title = "Reset Timer Status",
+        Title = "Reset Status & Wait Reasons",
         Desc = "Initializing...",
     })
 
@@ -5940,13 +5994,22 @@ local function buildUI()
                         end
                     end
                     local gainLine = #gainParts > 0 and ("\nPending Gains: " .. table.concat(gainParts, " | ")) or ""
+                    local waitLines = {}
+                    for _, def in ipairs(RESET_LAYER_DEFS) do
+                        if Config.ResetLayers[def.id] then
+                            table.insert(waitLines, def.id .. ": " .. (ResetLayerController.WaitingReasons[def.id] or "Checking..."))
+                        end
+                    end
+                    if ResetLayerController.LastError then table.insert(waitLines, "Error: " .. ResetLayerController.LastError) end
+                    local waitLine = #waitLines > 0 and ("\n" .. table.concat(waitLines, "\n")) or ""
                     resetStatusPara:SetDesc(string.format(
-                        "Countdown Remaining: %s | Since Last Buy: %s | Last Reset: %s%s%s",
+                        "Countdown Remaining: %s | Since Last Buy: %s | Last Confirmed Reset: %s%s%s%s",
                         SafeUtils.formatDuration(rem),
                         SafeUtils.formatDuration(sinceBuy),
                         State.LastResetLayer,
                         cdLine,
-                        gainLine
+                        gainLine,
+                        waitLine
                     ))
                 end
 

@@ -22,7 +22,7 @@ loadstring(game:HttpGet("https://raw.githubusercontent.com/TheRealestCVDG/upgrad
 **Features:**
 - **11 Upgrade Trees** with Cheapest / Most Expensive / Tree Order / Nearest policies, reserve %, remote click / auto-TP, and branch isolation
 - **Optional Tab**: Independent Useless tree autobuyer for the Extra / Useless and Useless Rebirth upgrades, plus a Useless-only Buy Once button. Off by default; shares the main purchase settings.
-- **Reset Layers** with separate per-layer cooldowns, countdown timer, branch upgrade-wait gates, and optional **Smart Reset ROI** multiplier gate
+- **Reset Layers** with separate per-layer cooldowns, countdown timer, branch upgrade-wait gates, and optional **Smart Reset ROI** multiplier gate; reset priority before purchases, live wait reasons, server-confirmed reset tracking, and Reboot thresholds matched to the milestone board
 - **Studs Automation** (`StudClick`, board upgrades with priority order, `Desert` & `Cactus` trees, and separate cooldowns for `Studify`, `Cactus`, `Snowstorm`, and `Singularity`)
 - **Events Tab**:
   - **1M Visits Event** (`Visits` / `Likes` / `Ccu` subtree toggles, `Update 0 -> 10`, `CCU-Ify`, `New Game Loop` with separate cooldowns)
