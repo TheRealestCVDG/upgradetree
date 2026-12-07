@@ -1555,6 +1555,90 @@ function GameState:GetSnapshot()
     }
 end
 
+local MILESTONE_BOARDS = {
+    { name = "Singularities", gui = "SingularityBoardGui", prefix = "Singularity", stat = "Singularity" },
+    { name = "Reboots", gui = "RebootBoardGui", prefix = "Reboot", stat = "Reboot" },
+    { name = "Prestiges", gui = "PrestigeGui", prefix = "Prestige", stat = "Prestige" },
+    { name = "Dark Matter", gui = "DarkMatterGui", prefix = "DarkMatter", stat = "DarkMatter" },
+    { name = "Studify", gui = "StudifyBoardGui", prefix = "Studify", stat = "Studify" },
+    { name = "Snowstorms", gui = "SnowstormBoardGui", prefix = "Snowstorm", stat = "Snowstorm" },
+    { name = "Halloween Loops", gui = "HalloweenLoopGui", prefix = "Loop", stat = "HalloweenLoop" },
+    { name = "Updates", gui = "UpdateBoardGui", prefix = "Update", stat = "Updates" },
+    { name = "New Game Loops", gui = "NewGameGui", prefix = "NewGame", stat = "NewGames" },
+}
+
+local function readMilestoneText(label)
+    local text = label.Text:gsub("<[^>]*>", "")
+    text = text:gsub("[ \t][ \t][ \t]+", "\n"):gsub("[ \t]+", " ")
+    return (text:gsub("^%s+", ""):gsub("%s+$", ""))
+end
+
+function GameState:GetMilestoneInfo(boardName, currencies)
+    local result = { available = false, entries = {}, notes = {}, current = 0 }
+    local playerGui = LocalPlayer and LocalPlayer:FindFirstChild("PlayerGui")
+    for _, def in ipairs(MILESTONE_BOARDS) do
+        if def.name == boardName then
+            result.current = (currencies or self:GetCurrencies())[def.stat] or 0
+            local gui = playerGui and playerGui:FindFirstChild(def.gui)
+            if not gui then
+                return result
+            end
+            local scrolling = gui:FindFirstChild("ScrollingFrame", true)
+            if not scrolling then
+                return result
+            end
+            for _, row in ipairs(scrolling:GetChildren()) do
+                local threshold = tonumber(string.match(row.Name, "^" .. def.prefix .. "(%d+)$"))
+                if row:IsA("GuiObject") and threshold then
+                    local rewards = {}
+                    for _, label in ipairs(row:GetDescendants()) do
+                        if label:IsA("TextLabel") and label.Name ~= "Number" then
+                            local visible = true
+                            local parent = label
+                            while parent and parent ~= row do
+                                if parent:IsA("GuiObject") and not parent.Visible then
+                                    visible = false
+                                    break
+                                end
+                                parent = parent.Parent
+                            end
+                            local text = readMilestoneText(label)
+                            local isHeading = label.Name == "Title" and tonumber(string.match(text, "(%d+)%s*$")) == threshold
+                            if visible and text ~= "" and not isHeading then
+                                table.insert(rewards, { text = text, order = label.LayoutOrder, y = label.AbsolutePosition.Y, x = label.AbsolutePosition.X, name = label.Name })
+                            end
+                        end
+                    end
+                    table.sort(rewards, function(a, b)
+                        if a.order ~= b.order then return a.order < b.order end
+                        if a.y ~= b.y then return a.y < b.y end
+                        if a.x ~= b.x then return a.x < b.x end
+                        return a.name < b.name
+                    end)
+                    local lines = {}
+                    for _, reward in ipairs(rewards) do table.insert(lines, reward.text) end
+                    table.insert(result.entries, { threshold = threshold, reward = table.concat(lines, "\n") })
+                end
+            end
+            table.sort(result.entries, function(a, b) return a.threshold < b.threshold end)
+            local bg = gui:FindFirstChild("BG")
+            for _, container in ipairs({ scrolling, bg or gui }) do
+                for _, label in ipairs(container:GetChildren()) do
+                    if (label:IsA("TextLabel") or label:IsA("TextButton")) and label.Visible then
+                        local text = readMilestoneText(label)
+                        if text ~= "" and (container == scrolling or label:IsA("TextButton") and string.find(text, "%d")) then
+                            table.insert(result.notes, text)
+                        end
+                    end
+                end
+            end
+            result.available = #result.entries > 0
+            return result
+        end
+    end
+    return result
+end
+
 --// =========================================================================
 --// 5. PURCHASE POLICY (PURE EVALUATOR)
 --// =========================================================================
@@ -5358,6 +5442,63 @@ local function buildUI()
         end,
     })
 
+    --// Info: Live Milestone Boards
+    local TabInfo = Window:Tab({ Title = "Info", Icon = "info" })
+    TabInfo:Section({ Title = "Milestone Boards" })
+    local milestoneNames = {}
+    for _, def in ipairs(MILESTONE_BOARDS) do table.insert(milestoneNames, def.name) end
+    local selectedMilestoneBoard = milestoneNames[1]
+    local milestoneProgressPara
+    local milestoneRewardsPara
+    local lastMilestoneRefresh = 0
+    local function refreshMilestoneInfo(currencies)
+        if not State.Running then return end
+        local info = GameState:GetMilestoneInfo(selectedMilestoneBoard, currencies)
+        local summary = "Current " .. selectedMilestoneBoard .. ": " .. SafeUtils.formatNumber(info.current)
+        local rewards = {}
+        local nextThreshold
+        for _, entry in ipairs(info.entries) do
+            local reached = info.current >= entry.threshold
+            if not reached and not nextThreshold then nextThreshold = entry.threshold end
+            table.insert(rewards, string.format("%s %s %s\n%s",
+                reached and "[Met]" or "[Not met]", selectedMilestoneBoard, SafeUtils.formatNumber(entry.threshold),
+                entry.reward ~= "" and entry.reward or "No reward text currently available."))
+        end
+        if info.available then
+            summary = summary .. (nextThreshold and (" | Next milestone: " .. SafeUtils.formatNumber(nextThreshold)) or " | All listed milestones met")
+            if #info.notes > 0 then summary = summary .. "\n" .. table.concat(info.notes, "\n") end
+            summary = summary .. "\nStatus uses your current count. Refreshes every 2 seconds."
+        else
+            summary = summary .. "\nThis board is not available yet. It will refresh when the game loads it."
+        end
+        if milestoneProgressPara and type(milestoneProgressPara.SetDesc) == "function" then
+            milestoneProgressPara:SetDesc(summary)
+        end
+        if milestoneRewardsPara and type(milestoneRewardsPara.SetDesc) == "function" then
+            milestoneRewardsPara:SetDesc(#rewards > 0 and table.concat(rewards, "\n\n") or "Waiting for milestone board text...")
+        end
+        lastMilestoneRefresh = os.clock()
+    end
+    TabInfo:Dropdown({
+        Title = "Milestone Board",
+        Desc = "Browse every listed milestone and its rewards, including goals you have not reached.",
+        Values = milestoneNames,
+        Value = selectedMilestoneBoard,
+        Callback = function(value)
+            if type(value) == "string" and table.find(milestoneNames, value) then
+                selectedMilestoneBoard = value
+                pcall(refreshMilestoneInfo)
+            end
+        end,
+    })
+    milestoneProgressPara = TabInfo:Paragraph({ Title = "Progress & Requirements", Desc = "Loading..." })
+    milestoneRewardsPara = TabInfo:Paragraph({ Title = "Milestones & Rewards", Desc = "Loading..." })
+    TabInfo:Button({
+        Title = "Refresh Milestones",
+        Callback = function() pcall(refreshMilestoneInfo) end,
+    })
+    pcall(refreshMilestoneInfo)
+
     --// Tab 3: Status
     local TabStatus = Window:Tab({ Title = "Status", Icon = "activity" })
     local statusCurrPara = TabStatus:Paragraph({ Title = "Currencies & Income", Desc = "Loading..." })
@@ -5630,6 +5771,10 @@ local function buildUI()
                 local snap = GameState:GetSnapshot()
                 local plan = PurchasePolicy.Evaluate(snap, UpgradeAutobuyer:GetPurchaseConfig(false), State.NodeAttempts, now)
                 local c = snap.currencies
+
+                if now - lastMilestoneRefresh >= 2 then
+                    pcall(refreshMilestoneInfo, c)
+                end
 
                 if statusCurrPara and type(statusCurrPara.SetDesc) == "function" then
                     statusCurrPara:SetDesc(string.format(

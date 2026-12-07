@@ -28,6 +28,7 @@ loadstring(game:HttpGet("https://raw.githubusercontent.com/TheRealestCVDG/upgrad
   - **1M Visits Event** (`Visits` / `Likes` / `Ccu` subtree toggles, `Update 0 -> 10`, `CCU-Ify`, `New Game Loop` with separate cooldowns)
   - **Halloween Event** (`Pumpkins` / `Zombies` / `Ghosts` subtree toggles, synced `Zombie` / `Ghost` / `HalloweenLoop` resets, and optional countdown bypass)
 - **Extras Tab**: Code Redeemer (auto-scrape + custom code), Nametag Manager (`EquipNametag` + auto-equip), and anonymous **Discord Milestone Webhooks**
+- **Info Tab**: Browse live milestone requirements and rewards for Singularities, Reboots, Prestiges, Dark Matter, Studify, Snowstorms, Halloween Loops, Updates, and New Game Loops, with current progress and automatic refresh.
 - **Status & Live ETAs**: Real-time currency `/s` rates, reset pending gains, and live ETAs to next upgrades and reset milestones
 - **Overnight AFK & Misc**: 20m Anti-AFK, Auto-Reconnect + `queue_on_teleport`, Admin Jumpscare Blocker, Silent AFK Game Settings preset, Black Screen Mode, FPS Cap, GPU Optimizer, and fixed Blackhole Atom Collector (`Button11a` or `Reboot >= 1`, auto-synced cooldown, optional visual cleanup)
 
